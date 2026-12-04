@@ -1920,6 +1920,7 @@ void EmitProgram(EmitterState& state) {
 	}
 	DeclareMirrorMetadata(state);
 	DefineIndirectBufferLoads(ctx);
+	DefineImageHeapFunctions(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);
 	if (program.info.uses_swizzle) {
