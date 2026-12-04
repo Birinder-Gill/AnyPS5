@@ -2732,6 +2732,9 @@ void TextureCache::InitializeImage(ImageId id) {
 		}
 		UploadImage(image, *source, source_offset);
 		image.ClearBufferModified();
+		if (image.ConsumeGpuOverwrittenByCpu()) {
+			image.ClearGpuModified();
+		}
 	}
 	image.RefreshComplete();
 	SyncGpuModifiedPages(image);
@@ -3075,8 +3078,12 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 						}
 					}
 				}
+				const auto had_gpu_content = image.HasGpuContent();
 				command.endRendering();
 				CommitGpuWrite(image);
+				if (desc.candidate && desc.type == BindingType::Texture && !had_gpu_content) {
+					image.MarkDccClearOnly();
+				}
 				return;
 			}
 		}
@@ -3172,10 +3179,14 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				runs.push_back({image_first + slice, 1, clear});
 			}
 			if (!runs.empty()) {
+				const auto had_gpu_content = image.HasGpuContent();
 				ClearImageLayers(m_scheduler.Current(), id, depth ? image.backing.format : clear_format,
 				                 {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
 				                  view.base_level, 1, image_first, count},
 				                 runs, true);
+				if (!expand && desc.type == BindingType::Texture && !had_gpu_content) {
+					image.MarkDccClearOnly();
+				}
 			}
 		}
 		if (memo.key != key || !backing_kept() || !memo.has_stamps) {
@@ -4314,8 +4325,8 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 					       image->info.data.address == desc.info.data.address &&
 					       image->info.type == desc.info.type &&
 					       image->info.extent != desc.info.extent &&
-					       (image->IsGpuModified() || image->binding.is_target ||
-					        image->binding.shader_write || image->usage.render_target) &&
+					       (image->HasGpuContent() || image->binding.is_target ||
+					        image->binding.shader_write) &&
 					       !(BaseTrimEnabled() &&
 					         ChainLevel(full_chain ? *full_chain : desc.info, image->info, level));
 			    })) {
@@ -4568,6 +4579,9 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
 				                           item.tiled ? image.info.LinearSize() : image.info.data.size);
 				image.ClearBufferModified();
+				if (image.ConsumeGpuOverwrittenByCpu()) {
+					image.ClearGpuModified();
+				}
 				image.RefreshComplete();
 				SyncGpuModifiedPages(image);
 			}
