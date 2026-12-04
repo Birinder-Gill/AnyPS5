@@ -28,7 +28,11 @@ struct RendererPipelineCache {
 	vk::PipelineCache     cache;
 	std::filesystem::path path;
 	std::string           signature;
-	bool                  lookup = false;
+	bool                  lookup        = false;
+	size_t                empty_size    = 0;
+	size_t                saved_size    = 0;
+	uint64_t              saved_hash    = 0;
+	bool                  saved_on_disk = false;
 };
 
 std::mutex g_renderer_cache_mutex;
@@ -44,11 +48,22 @@ void SaveRendererPipelineCache(vk::Device device, const RendererPipelineCache& c
 	std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[size]);
 	if (!bytes) return;
 	if (device.getPipelineCacheData(cache.cache, &size, bytes.get()) != vk::Result::eSuccess || size == 0) return;
+	const uint64_t hash = XXH3_64bits(bytes.get(), size);
+	if (cache.saved_on_disk && size == cache.saved_size && hash == cache.saved_hash) return;
 	std::error_code error;
 	if (!cache.path.parent_path().empty()) std::filesystem::create_directories(cache.path.parent_path(), error);
 	if (!error) {
-		const auto result = DriverCacheFile::Write(cache.path, cache.signature, {bytes.get(), size});
-		if (result != DriverCacheFile::WriteResult::Written) {
+		const auto result = DriverCacheFile::Write(cache.path, cache.signature, {bytes.get(), size},
+		                                           DriverCacheFile::ChunkBytes, hash);
+		if (result == DriverCacheFile::WriteResult::Written) {
+			const std::scoped_lock cache_lock(g_renderer_cache_mutex);
+			if (const auto found = g_renderer_caches.find(static_cast<VkDevice>(device));
+			    found != g_renderer_caches.end()) {
+				found->second.saved_size    = size;
+				found->second.saved_hash    = hash;
+				found->second.saved_on_disk = true;
+			}
+		} else {
 			std::fprintf(stderr, "Vulkan renderer pipeline cache: could not save %zu bytes\n", size);
 		}
 	}
@@ -88,7 +103,20 @@ vk::Result CreateRendererPipeline(vk::Device device, vk::PipelineCache cache, co
 		             hit ? "Success" : needs_compile ? "PipelineCompileRequired" : "ProbeFailed",
 		             static_cast<long long>(timestamp));
 	}
-	if (hit || result == vk::Result::eErrorDeviceLost) return result;
+	if (hit) {
+		if (renderer.cache && !renderer.saved_on_disk) {
+			size_t size = 0;
+			if (device.getPipelineCacheData(renderer.cache, &size, nullptr) == vk::Result::eSuccess &&
+			    size > renderer.empty_size) {
+				SaveRendererPipelineCache(device, renderer);
+				return result;
+			}
+			device.destroyPipeline(std::exchange(handle, {}), nullptr);
+		} else {
+			return result;
+		}
+	}
+	if (result == vk::Result::eErrorDeviceLost) return result;
 	if (handle) device.destroyPipeline(std::exchange(handle, {}), nullptr);
 	const auto compiled = create(renderer.cache, info);
 	if (renderer.cache && compiled == vk::Result::eSuccess && handle) SaveRendererPipelineCache(device, renderer);
@@ -325,10 +353,16 @@ void OpenRendererPipelineCache(vk::Device device, const vk::PhysicalDeviceProper
 		info = {};
 		if (Create(device, info, cache) != vk::Result::eSuccess) cache = nullptr;
 	}
+	size_t empty_size = 0;
+	if (cache && initial.size == 0) {
+		if (device.getPipelineCacheData(cache, &empty_size, nullptr) != vk::Result::eSuccess) empty_size = 0;
+	}
 	if (cache || PipelineAuditEnabled()) {
 		const std::scoped_lock lock(g_renderer_cache_mutex);
 		const auto [position, inserted] = g_renderer_caches.try_emplace(
-		    static_cast<VkDevice>(device), RendererPipelineCache {cache, path, std::move(signature), pipeline_cache_lookup});
+		    static_cast<VkDevice>(device),
+		    RendererPipelineCache {cache, path, std::move(signature), pipeline_cache_lookup, empty_size,
+		                           initial.size, initial.hash, initial.size != 0});
 		if (!inserted) Destroy(device, cache);
 	}
 }
