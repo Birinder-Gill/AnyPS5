@@ -1802,7 +1802,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	if (readback.tick != 0) {
 		KYTY_FRAME_STAGE(Readback);
 		m_scheduler.Wait(readback.tick);
-		m_scheduler.PopPendingOperations();
+		m_scheduler.PopPendingOperations(true);
 	}
 	readback.build_count = 0;
 	readback.build_slots.clear();

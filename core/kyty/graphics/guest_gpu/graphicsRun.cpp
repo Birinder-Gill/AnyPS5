@@ -1762,7 +1762,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 						if (pending != 0) {
 							scheduler.Wait(pending);
 							scheduler.WaitPriorityOperations(pending);
-							scheduler.PopPendingOperations();
+							scheduler.PopPendingOperations(true);
 						}
 					}
 					if (gpu_ordered) {
