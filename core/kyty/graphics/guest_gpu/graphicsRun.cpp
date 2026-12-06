@@ -3089,6 +3089,7 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 								auto& queries = m_renderer.GetOcclusionQueries();
 								if (queries.HasPendingDumps()) {
 									GetScheduler().Finish();
+									GetScheduler().WaitPriorityOperations(GetScheduler().CurrentTick() - 1);
 									queries.PublishCompleted(true);
 								}
 							});

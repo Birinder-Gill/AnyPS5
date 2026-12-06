@@ -244,6 +244,80 @@ const char* ProbeCrossQueueLabelOrder(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* ProbeOcclusionDeferredWriteOrder(GraphicContext& graphics) {
+	constexpr uint64_t GuestBytes = 0x10000;
+	auto* guest = static_cast<uint8_t*>(
+	    GuestArena::GuestArenaAllocate_nid_postfix(GuestBytes, GuestBytes));
+	Require(guest != nullptr, "could not allocate occlusion test memory");
+	GuestArena::GuestArenaCommit_nid_postfix(guest, GuestBytes, 0x04, GuestBytes);
+	const auto base = reinterpret_cast<uint64_t>(guest);
+	const auto dump1 = base + 0x2000;
+	const auto dump2 = base + 0x2200;
+	const auto dump3 = base + 0x2400;
+	std::memset(guest + 0x2000, 0xef, OcclusionCounters::DumpSize);
+	std::memset(guest + 0x2200, 0xef, OcclusionCounters::DumpSize);
+	std::memset(guest + 0x2400, 0xef, OcclusionCounters::DumpSize);
+	std::array<uint32_t, 64> zeros {};
+	const char* failure = nullptr;
+
+	{
+		RenderContext renderer(graphics);
+		CommandProcessor producer(renderer, 0);
+		producer.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+		auto& queries = renderer.GetOcclusionQueries();
+		Require(queries.Enabled(), "the test needs an occlusion query pool");
+
+		queries.Dump(scheduler, dump1);
+		scheduler.DeferLabelWrite(
+		    [&renderer, dump2, zeros] {
+			    renderer.WriteFromCompletion(reinterpret_cast<void*>(dump2), zeros.data(),
+			                                 zeros.size() * sizeof(uint32_t));
+		    },
+		    dump2, std::span<const uint32_t>(zeros), CommandScheduler::LabelProducer::WriteData);
+		queries.Dump(scheduler, dump2);
+		if (scheduler.FindPendingLabel(dump2, sizeof(uint32_t)).has_value()) {
+			failure = "occlusion dump did not invalidate prior pending zero label";
+		}
+
+		const auto tick1 = scheduler.CurrentTick();
+		scheduler.Flush();
+		WaitForTick(scheduler, tick1);
+
+		uint64_t q1 = 0;
+		uint64_t q2 = 0;
+		std::memcpy(&q1, guest + 0x2000, sizeof(q1));
+		std::memcpy(&q2, guest + 0x2200, sizeof(q2));
+		if (failure == nullptr && ((q1 & OcclusionCounters::ReadyBit) == 0 || (q2 & OcclusionCounters::ReadyBit) == 0)) {
+			failure = "same-tick deferred zero write overwrote later occlusion dump";
+		}
+
+		if (failure == nullptr) {
+			queries.Dump(scheduler, dump3);
+			scheduler.DeferLabelWrite(
+			    [&renderer, dump3, zeros] {
+				    renderer.WriteFromCompletion(reinterpret_cast<void*>(dump3), zeros.data(),
+				                                 zeros.size() * sizeof(uint32_t));
+			    },
+			    dump3, std::span<const uint32_t>(zeros), CommandScheduler::LabelProducer::WriteData);
+			const auto tick2 = scheduler.CurrentTick();
+			scheduler.Flush();
+			WaitForTick(scheduler, tick2);
+
+			uint64_t q3 = 0;
+			std::memcpy(&q3, guest + 0x2400, sizeof(q3));
+			if (q3 != 0) {
+				failure = "later deferred zero write on same tick did not win over prior occlusion dump";
+			}
+		}
+	}
+
+	GuestArena::GuestArenaReset_nid_postfix(guest, GuestBytes);
+	GuestArena::GuestArenaRelease_nid_postfix(guest, GuestBytes);
+	return failure;
+}
+
 const char* ProbeBufferWriteCoverageCase(GraphicContext& graphics, bool per_invocation) {
 	constexpr uint64_t Page = 0x4000;
 	constexpr int CpuReadWrite = 0x03;
@@ -648,8 +722,13 @@ int RunProbe(const char* name, const char* (*probe)(GraphicContext&)) {
 }
 
 extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage) {
-	return buffer_write_coverage ? RunProbe("kyty_shim_buffer_write_coverage", ProbeBufferWriteCoverage)
-	                             : RunProbe("kyty_shim_cross_queue_label_order", ProbeCrossQueueLabelOrder);
+	if (buffer_write_coverage) {
+		return RunProbe("kyty_shim_buffer_write_coverage", ProbeBufferWriteCoverage);
+	}
+	return RunProbe("kyty_shim_cross_queue_label_order", [](GraphicContext& graphics) -> const char* {
+		if (const auto* failure = ProbeCrossQueueLabelOrder(graphics)) return failure;
+		return ProbeOcclusionDeferredWriteOrder(graphics);
+	});
 }
 
 extern "C" int RunKytyRendererShutdownTest() {

@@ -176,6 +176,7 @@ private:
 		size_t   end_dump       = 0;
 	};
 
+	void                   PublishUpTo(uint64_t max_seq);
 	void                   PublishFront(size_t count);
 	[[nodiscard]] bool     ReadResults(uint64_t first_slot, uint64_t end_slot);
 	void                   WriteCounters(uint64_t address);
@@ -197,7 +198,6 @@ private:
 	mutable std::mutex          m_mutex;
 	OcclusionCounters::Segments m_segments;
 	uint64_t                    m_total = 0;
-	uint64_t                    m_completion_tick = 0;
 	std::deque<PendingDump>     m_pending;
 	std::vector<uint64_t>       m_results;
 	struct SlotHold {
