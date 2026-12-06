@@ -3163,6 +3163,22 @@ std::array<uint32_t, UserDataDwords> WideTableUserData() {
 	return user;
 }
 
+HostBuffer PrepareDispatchExtent(const Gpu& gpu, const Recompiler::IR::Bindings& layout,
+                                 std::vector<uint32_t>& shader_data) {
+	HostBuffer extent_buffer;
+	if (layout.dispatch_thread_dword == Recompiler::IR::PushData::NoStart) return extent_buffer;
+	extent_buffer = CreateHostBuffer(gpu, 16u, vk::BufferUsageFlagBits::eStorageBuffer |
+	                                               vk::BufferUsageFlagBits::eShaderDeviceAddress);
+	const std::array<uint32_t, 4> extent {0u, 1u, 1u, 0u};
+	std::memcpy(extent_buffer.mapped, extent.data(), sizeof(extent));
+	vk::BufferDeviceAddressInfo address_info;
+	address_info.buffer      = extent_buffer.buffer;
+	const uint64_t address   = gpu.device.getBufferAddress(address_info);
+	const uint32_t direct[3] = {0u, 0u, 0u};
+	Recompiler::IR::WriteDispatchExtent(shader_data.data() + layout.dispatch_thread_dword, direct, address);
+	return extent_buffer;
+}
+
 void RuntimeImageTables(const Gpu& gpu, bool wide = false) {
 	const std::string label = wide ? "run-time image table of 131072 entries" : "run-time image tables";
 	vk::PhysicalDeviceVulkan12Features supported12;
@@ -3264,6 +3280,7 @@ void RuntimeImageTables(const Gpu& gpu, bool wide = false) {
 	Require(Recompiler::IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
 	        label + ": the snapshot gives the table positions");
 	for (const auto& range: ranges) shader_data[layout.RuntimeTableDword() + range.root] = range.base;
+	HostBuffer extent_buffer = PrepareDispatchExtent(gpu, layout, shader_data);
 	Recompiler::IR::PushData push;
 	std::ranges::copy(shader_data, push.dwords.begin() + layout.push_data_start_dword);
 
@@ -3493,6 +3510,7 @@ void RuntimeImageTables(const Gpu& gpu, bool wide = false) {
 	for (auto& buffer: buffers) DestroyHostBuffer(gpu, buffer);
 	if (srt.buffer) DestroyHostBuffer(gpu, srt);
 	if (marks.buffer) DestroyHostBuffer(gpu, marks);
+	if (extent_buffer.buffer) DestroyHostBuffer(gpu, extent_buffer);
 }
 
 struct TableCostSetup {
@@ -3509,6 +3527,7 @@ struct TableCostSetup {
 	std::vector<HostBuffer> buffers;
 	HostBuffer              srt;
 	HostBuffer              marks;
+	HostBuffer              extent_buffer;
 	uint32_t                table_slots = 0;
 };
 
@@ -3544,6 +3563,7 @@ TableCostSetup BuildTableCost(const Gpu& gpu, const Recompiler::IR::CompiledShad
 		setup.table_slots = Recompiler::IR::RuntimeTableRanges(info.info.images, snapshot, ranges);
 		for (const auto& range: ranges) shader_data[layout.RuntimeTableDword() + range.root] = range.base;
 	}
+	setup.extent_buffer = PrepareDispatchExtent(gpu, layout, shader_data);
 	std::ranges::copy(shader_data, setup.push.dwords.begin() + layout.push_data_start_dword);
 
 	std::vector<vk::DescriptorSetLayoutBinding> set_bindings;
@@ -3716,6 +3736,7 @@ void DestroyTableCost(const Gpu& gpu, TableCostSetup& setup) {
 	}
 	if (setup.srt.buffer) DestroyHostBuffer(gpu, setup.srt);
 	if (setup.marks.buffer) DestroyHostBuffer(gpu, setup.marks);
+	if (setup.extent_buffer.buffer) DestroyHostBuffer(gpu, setup.extent_buffer);
 }
 
 void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, uint32_t groups, uint32_t texture_count,
