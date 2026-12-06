@@ -568,6 +568,7 @@ BufferCache::DeviceRelease BufferCache::ReleaseDeviceMemory() {
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		m_pending_gpu_labels.clear();
+		m_pending_gpu_label_count.store(0, std::memory_order_release);
 	}
 	DeviceRelease release;
 	if (m_guest_mirror != nullptr) release.mirror = m_guest_mirror->Teardown();
@@ -2795,29 +2796,44 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 		return {m_storage.get(), m_storage->Offset(vaddr)};
 	}
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
-	{
-		std::lock_guard readback_lock(m_readback_state_mutex);
-		InvalidatePendingGpuLabelsLocked(vaddr, size);
-		if (m_gpu_modified_ranges.Add(vaddr, size)) {
-			NoteGpuModifiedChange(vaddr, size, true);
-		}
-	}
-	const WrittenMemo now {.vaddr        = vaddr,
-	                       .size         = size,
-	                       .cpu_epoch    = RegionManager::CpuDirtyEpoch(),
-	                       .gpu_epoch    = RegionManager::GpuCleanEpoch(),
-	                       .region_epoch = CpuModificationEpoch(vaddr, size),
-	                       .registration = RegistrationEpoch()};
-	auto& memo = (*m_written_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots];
-	if (memo.Covers(now)) {
+	const auto        pending_labels = m_pending_gpu_label_count.load(std::memory_order_acquire);
+	const auto        remove_epoch   = m_gpu_modified_remove_epoch.load(std::memory_order_acquire);
+	const WrittenMemo now {.vaddr                     = vaddr,
+	                       .size                      = size,
+	                       .cpu_epoch                 = RegionManager::CpuDirtyEpoch(),
+	                       .gpu_epoch                 = RegionManager::GpuCleanEpoch(),
+	                       .region_epoch              = CpuModificationEpoch(vaddr, size),
+	                       .registration              = RegistrationEpoch(),
+	                       .gpu_modified_remove_epoch = remove_epoch};
+	auto&      memo        = (*m_written_memo)[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull >> 32u) % WrittenMemoSlots];
+	const bool memo_covers = memo.Covers(now);
+	if (pending_labels == 0 && memo_covers && memo.gpu_modified_remove_epoch == remove_epoch) {
 		if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 	} else {
+		bool     need_sync           = false;
+		uint64_t locked_remove_epoch = remove_epoch;
 		{
 			std::lock_guard readback_lock(m_readback_state_mutex);
-			NoteGpuLines(vaddr, size);
+			InvalidatePendingGpuLabelsLocked(vaddr, size);
+			const bool added = m_gpu_modified_ranges.Add(vaddr, size);
+			if (added) {
+				NoteGpuModifiedChange(vaddr, size, true);
+			}
+			locked_remove_epoch = m_gpu_modified_remove_epoch.load(std::memory_order_relaxed);
+			need_sync           = added || !memo_covers;
+			if (need_sync && !added) {
+				NoteGpuLines(vaddr, size);
+			}
 		}
-		(void)SynchronizeRange(vaddr, size, true, is_texel_buffer);
-		memo = now;
+		if (need_sync) {
+			(void)SynchronizeRange(vaddr, size, true, is_texel_buffer);
+			WrittenMemo updated               = now;
+			updated.gpu_modified_remove_epoch = locked_remove_epoch;
+			memo                              = updated;
+		} else {
+			if (MirrorCheck()) CheckMirrorRange(vaddr, size);
+			memo.gpu_modified_remove_epoch = locked_remove_epoch;
+		}
 	}
 	ForgetColorMetadataChecks(vaddr, size);
 	NoteWrite(vaddr, size, writer);
@@ -3141,6 +3157,7 @@ void BufferCache::InvalidatePendingGpuLabelsLocked(uint64_t vaddr, uint64_t size
 	std::erase_if(m_pending_gpu_labels, [vaddr, end](const PendingGpuLabel& entry) {
 		return entry.address < end && vaddr < entry.address + entry.size;
 	});
+	m_pending_gpu_label_count.store(static_cast<uint32_t>(m_pending_gpu_labels.size()), std::memory_order_release);
 }
 
 bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t size, GpuLabelToken* token) {
@@ -3178,6 +3195,7 @@ bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t siz
 			InvalidatePendingGpuLabelsLocked(address, size);
 			seq = ++m_gpu_label_seq;
 			m_pending_gpu_labels.push_back({address, size, seq});
+			m_pending_gpu_label_count.store(static_cast<uint32_t>(m_pending_gpu_labels.size()), std::memory_order_release);
 		}
 		*token = {
 		    .address       = address,
@@ -3200,6 +3218,14 @@ void BufferCache::CompleteGpuLabel(const GpuLabelToken& token) {
 	bool       completed   = false;
 	{
 		std::lock_guard readback_lock(m_readback_state_mutex);
+		struct PendingLabelCountSync {
+			const std::vector<PendingGpuLabel>& labels;
+			std::atomic<uint32_t>&              count;
+			~PendingLabelCountSync() noexcept {
+				count.store(static_cast<uint32_t>(labels.size()), std::memory_order_release);
+			}
+		};
+		const PendingLabelCountSync sync_label_count {m_pending_gpu_labels, m_pending_gpu_label_count};
 		const auto it = std::find_if(m_pending_gpu_labels.begin(), m_pending_gpu_labels.end(),
 		                             [&](const PendingGpuLabel& entry) {
 			                             return entry.seq == token.seq && entry.address == token.address &&
@@ -4603,6 +4629,9 @@ void BufferCache::NoteGpuModifiedChange(uint64_t vaddr, uint64_t size, bool dirt
 	constexpr uint64_t PageSize = 4096;
 	if (size == 0) {
 		return;
+	}
+	if (!dirty) {
+		m_gpu_modified_remove_epoch.fetch_add(1, std::memory_order_release);
 	}
 	InvalidateAheadMirror(vaddr, size);
 	InvalidatePendingGpuLabelsLocked(vaddr, size);

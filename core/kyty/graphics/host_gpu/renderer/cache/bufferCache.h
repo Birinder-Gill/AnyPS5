@@ -514,6 +514,7 @@ private:
 	Buffer                                            m_null_buffer;
 	mutable std::mutex                                m_readback_state_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
+	std::atomic<uint64_t>                             m_gpu_modified_remove_epoch {0};
 	std::map<uint64_t, uint64_t> m_wait_labels;
 	struct TraceWriters {
 		RangeSet shader;
@@ -612,6 +613,7 @@ private:
 		uint64_t seq     = 0;
 	};
 	std::vector<PendingGpuLabel>                      m_pending_gpu_labels;
+	std::atomic<uint32_t>                             m_pending_gpu_label_count {0};
 	uint64_t                                          m_gpu_label_seq          = 0;
 	void InvalidatePendingGpuLabelsLocked(uint64_t vaddr, uint64_t size) noexcept;
 	uint64_t                                          m_next_readback_batch    = 0;
@@ -779,12 +781,13 @@ private:
 	std::unique_ptr<std::array<StreamMemo, StreamMemoSlots>> m_stream_memo =
 	    std::make_unique<std::array<StreamMemo, StreamMemoSlots>>();
 	struct WrittenMemo {
-		uint64_t vaddr        = 0;
-		uint64_t size         = 0;
-		uint64_t cpu_epoch    = 0;
-		uint64_t gpu_epoch    = 0;
-		uint64_t region_epoch = 0;
-		uint64_t registration = 0;
+		uint64_t vaddr                     = 0;
+		uint64_t size                      = 0;
+		uint64_t cpu_epoch                 = 0;
+		uint64_t gpu_epoch                 = 0;
+		uint64_t region_epoch              = 0;
+		uint64_t registration              = 0;
+		uint64_t gpu_modified_remove_epoch = 0;
 		[[nodiscard]] bool Covers(const WrittenMemo& now) const noexcept {
 			return size != 0 && vaddr == now.vaddr && size == now.size && registration == now.registration &&
 			       ((cpu_epoch == now.cpu_epoch && gpu_epoch == now.gpu_epoch) ||
