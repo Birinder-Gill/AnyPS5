@@ -76,6 +76,14 @@ struct Ngs2ReverbDeleter {
 
 using Ngs2Reverb = std::unique_ptr<Ngs2ReverbState, Ngs2ReverbDeleter>;
 
+struct Ngs2RenderScratch;
+
+struct Ngs2RenderScratchDeleter {
+    void operator()(Ngs2RenderScratch* scratch) const;
+};
+
+using Ngs2RenderScratchPtr = std::unique_ptr<Ngs2RenderScratch, Ngs2RenderScratchDeleter>;
+
 struct Ngs2Voice;
 
 struct Ngs2ReturnCode {
@@ -266,6 +274,8 @@ struct Ngs2Voice {
     bool rendering = false;
     bool rendered = false;
     bool hasSamples = false;
+    std::uint32_t renderIndex = 0;
+    std::uint32_t rackIndex = 0;
 
     void SetEvent(std::uint32_t eventId);
     void ApplyPendingControls();
@@ -342,11 +352,12 @@ struct Ngs2System {
     std::array<std::array<std::uint8_t, 24>, 32> slotData{};
     std::array<bool, 32> slotSet{};
     float unnamedParam = 0.0f;
+    Ngs2RenderScratchPtr renderScratch;
 };
 
 std::string Ngs2Hex(std::uint32_t value);
 std::size_t Ngs2PcmSampleBytes(std::uint32_t waveformType);
-void Ngs2ReadPcmFrame(std::uint32_t waveformType, std::uint32_t channels, const std::uint8_t* frame, float* output);
+void Ngs2ReadPcmFrames(std::uint32_t waveformType, std::uint32_t channels, const std::uint8_t* frames, float* dest, std::uint32_t stride, std::uint32_t count);
 void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain);
 std::recursive_mutex& Ngs2Mutex();
 
