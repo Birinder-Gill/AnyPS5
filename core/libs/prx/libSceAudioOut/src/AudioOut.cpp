@@ -132,6 +132,9 @@ struct Port {
     SDL_AudioDeviceID device = 0;
     SDL_AudioSpec spec = {};
     HostGainRamp hostGain;
+    std::vector<std::uint8_t> prepareBuf;
+    std::vector<float> vibrationBuf;
+    std::vector<float> padFramesBuf;
 };
 
 static std::mutex g_mutex;
@@ -265,47 +268,89 @@ static const void* prepareBuffer(const Port& port, const void* data, std::vector
         auto* dst = reinterpret_cast<float*>(buf.data());
         const auto* src = static_cast<const float*>(data);
         const float mixLevel = static_cast<float>(port.mixLevel) / static_cast<float>(DEFAULT_VOLUME);
-        for (std::uint32_t fr = 0; fr < frames; fr++) {
-            for (std::uint32_t c = 0; c < ch; c++) {
-                const auto srcCh = isStd ? STD_8CH_MAP[c] : c;
-                dst[fr * ch + c] = src[fr * ch + srcCh] *
-                    (static_cast<float>(port.volume[c]) / static_cast<float>(DEFAULT_VOLUME)) * mixLevel;
+        float volScale[8]{};
+        for (std::uint32_t c = 0; c < ch; c++) {
+            volScale[c] = static_cast<float>(port.volume[c]) / static_cast<float>(DEFAULT_VOLUME);
+        }
+        if (isStd) {
+            for (std::uint32_t fr = 0; fr < frames; fr++) {
+                const float* srcFrame = src + static_cast<std::size_t>(fr) * 8;
+                float* dstFrame = dst + static_cast<std::size_t>(fr) * 8;
+                for (std::uint32_t c = 0; c < 8; c++) {
+                    dstFrame[c] = srcFrame[STD_8CH_MAP[c]] * volScale[c] * mixLevel;
+                }
+            }
+        } else {
+            for (std::uint32_t fr = 0; fr < frames; fr++) {
+                const float* srcFrame = src + static_cast<std::size_t>(fr) * ch;
+                float* dstFrame = dst + static_cast<std::size_t>(fr) * ch;
+                for (std::uint32_t c = 0; c < ch; c++) {
+                    dstFrame[c] = srcFrame[c] * volScale[c] * mixLevel;
+                }
             }
         }
     } else {
         auto* dst = reinterpret_cast<std::int16_t*>(buf.data());
         const auto* src = static_cast<const std::int16_t*>(data);
-        for (std::uint32_t fr = 0; fr < frames; fr++) {
-            for (std::uint32_t c = 0; c < ch; c++) {
-                const auto srcCh = isStd ? STD_8CH_MAP[c] : c;
-                std::int64_t s = static_cast<std::int64_t>(src[fr * ch + srcCh]) *
-                    port.volume[c] * port.mixLevel / (static_cast<std::int64_t>(DEFAULT_VOLUME) * DEFAULT_VOLUME);
-                s = std::clamp(s,
-                    static_cast<std::int64_t>(std::numeric_limits<std::int16_t>::min()),
-                    static_cast<std::int64_t>(std::numeric_limits<std::int16_t>::max()));
-                dst[fr * ch + c] = static_cast<std::int16_t>(s);
+        const std::int64_t denom = static_cast<std::int64_t>(DEFAULT_VOLUME) * DEFAULT_VOLUME;
+        std::int64_t volMix[8]{};
+        for (std::uint32_t c = 0; c < ch; c++) {
+            volMix[c] = static_cast<std::int64_t>(port.volume[c]) * port.mixLevel;
+        }
+        constexpr auto s16Min = static_cast<std::int64_t>(std::numeric_limits<std::int16_t>::min());
+        constexpr auto s16Max = static_cast<std::int64_t>(std::numeric_limits<std::int16_t>::max());
+        if (isStd) {
+            for (std::uint32_t fr = 0; fr < frames; fr++) {
+                const auto* srcFrame = src + static_cast<std::size_t>(fr) * 8;
+                auto* dstFrame = dst + static_cast<std::size_t>(fr) * 8;
+                for (std::uint32_t c = 0; c < 8; c++) {
+                    const std::int64_t s = static_cast<std::int64_t>(srcFrame[STD_8CH_MAP[c]]) * volMix[c] / denom;
+                    dstFrame[c] = static_cast<std::int16_t>(std::clamp(s, s16Min, s16Max));
+                }
+            }
+        } else {
+            for (std::uint32_t fr = 0; fr < frames; fr++) {
+                const auto* srcFrame = src + static_cast<std::size_t>(fr) * ch;
+                auto* dstFrame = dst + static_cast<std::size_t>(fr) * ch;
+                for (std::uint32_t c = 0; c < ch; c++) {
+                    const std::int64_t s = static_cast<std::int64_t>(srcFrame[c]) * volMix[c] / denom;
+                    dstFrame[c] = static_cast<std::int16_t>(std::clamp(s, s16Min, s16Max));
+                }
             }
         }
     }
     return buf.data();
 }
 
-static std::vector<float> prepareVibration(const Port& port, const void* data) {
+static const float* prepareVibration(Port& port, const void* data) {
     checkedBufferSize(port.samplesNum, AUDIO_OUT2_PAD_CHANNELS, sizeof(float));
-    std::vector<std::uint8_t> prepared;
-    const auto* samples = prepareBuffer(port, data, prepared);
-    std::vector<float> pad(static_cast<std::size_t>(port.samplesNum) * AUDIO_OUT2_PAD_CHANNELS, 0.0f);
+    const auto* samples = prepareBuffer(port, data, port.prepareBuf);
+    const std::size_t padCount = static_cast<std::size_t>(port.samplesNum) * AUDIO_OUT2_PAD_CHANNELS;
+    port.vibrationBuf.resize(padCount);
+    std::fill(port.vibrationBuf.begin(), port.vibrationBuf.end(), 0.0f);
+    float* padData = port.vibrationBuf.data();
     constexpr float unity[2] = {1.0f, 1.0f};
-    for (std::uint32_t frame = 0; frame < port.samplesNum; ++frame) {
-        float input[2]{};
-        for (int channel = 0; channel < port.channels; ++channel) {
-            const auto index = static_cast<std::size_t>(frame) * port.channels + channel;
-            input[channel] = formatIsFloat(port.format) ? static_cast<const float*>(samples)[index] : static_cast<const std::int16_t*>(samples)[index] / 32768.0f;
+    if (formatIsFloat(port.format)) {
+        const auto* src = static_cast<const float*>(samples);
+        for (std::uint32_t frame = 0; frame < port.samplesNum; ++frame) {
+            float input[2]{};
+            for (int channel = 0; channel < port.channels; ++channel) {
+                input[channel] = src[static_cast<std::size_t>(frame) * port.channels + channel];
+            }
+            AudioOut2AccumulatePadFrame(AudioOut2Route::PadVibration, input, port.channels, unity, padData + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
         }
-        AudioOut2AccumulatePadFrame(AudioOut2Route::PadVibration, input, port.channels, unity, pad.data() + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
+    } else {
+        const auto* src = static_cast<const std::int16_t*>(samples);
+        for (std::uint32_t frame = 0; frame < port.samplesNum; ++frame) {
+            float input[2]{};
+            for (int channel = 0; channel < port.channels; ++channel) {
+                input[channel] = src[static_cast<std::size_t>(frame) * port.channels + channel] * (1.0f / 32768.0f);
+            }
+            AudioOut2AccumulatePadFrame(AudioOut2Route::PadVibration, input, port.channels, unity, padData + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS);
+        }
     }
-    AudioOut2FinishPadMix(pad.data(), port.samplesNum);
-    return pad;
+    AudioOut2FinishPadMix(padData, port.samplesNum);
+    return padData;
 }
 
 static void sleepUs(std::unique_lock<std::mutex>& lock, std::uint64_t us) {
@@ -327,19 +372,17 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         return;
     }
 
-    std::vector<std::uint8_t> prepareBuf;
-    std::vector<float> padFrames;
     const void* queueData = nullptr;
     std::uint32_t queueSize = 0;
     if (port.type == PORT_TYPE_VIBRATION) {
         queueSize = checkedBufferSize(port.samplesNum, port.padLayout.channels, sizeof(float));
-        const auto pad = prepareVibration(port, data);
-        padFrames.resize(static_cast<std::size_t>(port.samplesNum) * port.padLayout.channels);
-        AudioOut2WritePadFrames(pad.data(), port.padLayout, padFrames.data(), port.samplesNum, Pad::RumblePercent());
-        queueData = padFrames.data();
+        const float* pad = prepareVibration(port, data);
+        port.padFramesBuf.resize(static_cast<std::size_t>(port.samplesNum) * port.padLayout.channels);
+        AudioOut2WritePadFrames(pad, port.padLayout, port.padFramesBuf.data(), port.samplesNum, Pad::RumblePercent());
+        queueData = port.padFramesBuf.data();
     } else {
-        queueData = prepareBuffer(port, data, prepareBuf);
-        queueData = HostGainFilter(port.hostGain, HostVolumeGain_nid_no_patch(), queueData, formatIsFloat(port.format), port.samplesNum, static_cast<unsigned>(port.channels), prepareBuf);
+        queueData = prepareBuffer(port, data, port.prepareBuf);
+        queueData = HostGainFilter(port.hostGain, HostVolumeGain_nid_no_patch(), queueData, formatIsFloat(port.format), port.samplesNum, static_cast<unsigned>(port.channels), port.prepareBuf);
         queueSize = checkedBufferSize(port.samplesNum, static_cast<std::uint32_t>(port.channels), bytesPerSample(port.format));
     }
 
@@ -382,20 +425,20 @@ static void outputVirtualPort(Port& port, const void* data, std::unique_lock<std
     if (data != nullptr) {
         checkedBufferSize(port.samplesNum, static_cast<std::uint32_t>(port.channels), bytesPerSample(port.format));
     }
-    const auto pad = port.type == PORT_TYPE_VIBRATION && data != nullptr ? prepareVibration(port, data) : std::vector<float>{};
+    const float* pad = port.type == PORT_TYPE_VIBRATION && data != nullptr ? prepareVibration(port, data) : nullptr;
     paceVirtualPort(port, data != nullptr, lock);
     const auto source = static_cast<int>(&port - g_ports) + 1;
     if (port.type == PORT_TYPE_VIBRATION && data == nullptr) PadClearLegacyAudioHaptics_nid_postfix(source);
-    if (!pad.empty() && PadHapticStreamOpen_nid_postfix()) {
-        PadSubmitHapticFrames_nid_postfix(pad.data() + AUDIO_OUT2_PAD_VIBRATION_LEFT, pad.data() + AUDIO_OUT2_PAD_VIBRATION_RIGHT, AUDIO_OUT2_PAD_CHANNELS, port.samplesNum, port.freq);
-    } else if (!pad.empty()) {
+    if (pad != nullptr && PadHapticStreamOpen_nid_postfix()) {
+        PadSubmitHapticFrames_nid_postfix(pad + AUDIO_OUT2_PAD_VIBRATION_LEFT, pad + AUDIO_OUT2_PAD_VIBRATION_RIGHT, AUDIO_OUT2_PAD_CHANNELS, port.samplesNum, port.freq);
+    } else if (pad != nullptr) {
         constexpr std::uint32_t grainFrames = 256;
         const auto begin = port.virtualQueueEnd - (1000000ULL * port.samplesNum) / port.freq;
         for (std::uint32_t frame = 0; frame < port.samplesNum;) {
             const auto count = std::min(grainFrames, port.samplesNum - frame);
             const auto start = begin + (1000000ULL * frame) / port.freq;
             const auto end = begin + (1000000ULL * (frame + count)) / port.freq;
-            const auto rumble = AudioOut2RumbleFromPadFrames(pad.data() + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS, count);
+            const auto rumble = AudioOut2RumbleFromPadFrames(pad + static_cast<std::size_t>(frame) * AUDIO_OUT2_PAD_CHANNELS, count);
             PadQueueLegacyAudioHaptics_nid_postfix(source, start, end, rumble[0], rumble[1]);
             frame += count;
         }
