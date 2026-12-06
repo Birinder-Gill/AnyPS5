@@ -581,6 +581,7 @@ void TestDirectNonCpReleaseAndGpuReDirty(RenderContext& renderer);
 void TestUrgentCommandsDuringGpuWait(RenderContext& renderer);
 void TestConcurrentOffThreadReadbackQueue(RenderContext& renderer, GraphicContext& graphics);
 void TestCoalescedIdleBufferFlush(RenderContext& renderer, uint64_t base_addr);
+void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr);
 
 void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	constexpr uint64_t GuestBytes = 0x40000;
@@ -603,6 +604,7 @@ void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	TestUrgentCommandsDuringGpuWait(renderer);
 	TestConcurrentOffThreadReadbackQueue(renderer, graphics);
 	TestCoalescedIdleBufferFlush(renderer, base_addr);
+	TestRewindFlushDeferral(renderer, base_addr);
 
 	renderer.GetGpu().WaitForIdle();
 	renderer.ShutdownGpu();
@@ -905,6 +907,186 @@ void TestCoalescedIdleBufferFlush(RenderContext& renderer, uint64_t base_addr) {
 		single_landed = wait_submitted() > tick_after && published_label(idle_label, 0x9988776655443322ull);
 	});
 	Require(single_landed, "coalesce flush: uncontested single idle submission stalled without flushing");
+}
+
+void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
+	auto&      gpu          = renderer.GetGpu();
+	auto&      scheduler    = renderer.GetCommandScheduler();
+	const auto scratch_addr = base_addr + 0x18000u;
+	const auto align_addr   = base_addr + 0x18200u;
+
+	const auto label_eq = [](uint64_t address, uint64_t expected) {
+		return std::atomic_ref<const uint64_t>(*reinterpret_cast<const uint64_t*>(address))
+		           .load(std::memory_order_acquire) == expected;
+	};
+
+	std::vector<uint32_t> align_cmd;
+	AppendWriteData32(align_cmd, align_addr, 0xaaaa0001u);
+	const auto align_to_gfx = [&] {
+		gpu.WaitForIdle();
+		gpu.SubmitCompute(0x20, align_cmd);
+		gpu.WaitForIdle();
+	};
+
+	{
+		align_to_gfx();
+		const auto label_a = base_addr + 0x18800u;
+		const auto out_a   = base_addr + 0x18808u;
+		const auto label_b = base_addr + 0x18810u;
+		std::memset(reinterpret_cast<void*>(label_a), 0, 24u);
+
+		std::vector<uint32_t> cmd_a;
+		AppendDmaFill(cmd_a, scratch_addr, 0x11001100u, 64u);
+		AppendReleaseMem64(cmd_a, label_a, 0xa1a1a1a100000001ull);
+		const size_t ctrl_a_idx = cmd_a.size() + 1u;
+		cmd_a.push_back(KYTY_PM4(2, Pm4::IT_REWIND, 0));
+		cmd_a.push_back(0u);
+		AppendWriteData32(cmd_a, out_a, 0x1111aaaau);
+
+		std::vector<uint32_t> cmd_b;
+		AppendDmaFill(cmd_b, scratch_addr + 64u, 0x22002200u, 64u);
+		AppendReleaseMem64(cmd_b, label_b, 0xb2b2b2b200000002ull);
+
+		bool held = false;
+		ScopeExit cleanup {[&] {
+			if (held) gpu.ReleaseSubmissions();
+			std::atomic_ref<uint32_t>(cmd_a[ctrl_a_idx]).store(0x80000000u, std::memory_order_release);
+			gpu.WaitForIdle();
+		}};
+		Require(gpu.HoldSubmissions(5000), "rewind defer case 1: failed to hold submissions");
+		held                    = true;
+		const auto flush_before = gpu.LatestFlushSequence();
+		const auto tick_before  = scheduler.CurrentTick();
+		gpu.Submit(cmd_a);
+		gpu.SubmitCompute(0x20, cmd_b);
+		held = false;
+		gpu.ReleaseSubmissions();
+
+		Require(WaitUntil([&] { return gpu.LatestFlushSequence() > flush_before; }, 5000),
+		        "rewind defer case 1: merged flush did not happen");
+		const bool landed = WaitUntil(
+		    [&] {
+			    return label_eq(label_a, 0xa1a1a1a100000001ull) && label_eq(label_b, 0xb2b2b2b200000002ull);
+		    },
+		    5000);
+		Require(landed, "rewind defer case 1: pre-rewind and cross-queue labels did not land");
+		Require(scheduler.CurrentTick() - tick_before == 1u,
+		        "rewind defer case 1: blocked IT_REWIND with ready second queue did not coalesce into 1 flush");
+
+		std::atomic_ref<uint32_t>(cmd_a[ctrl_a_idx]).store(0x80000000u, std::memory_order_release);
+		SettleLabels(renderer);
+		uint32_t val_a = 0;
+		std::memcpy(&val_a, reinterpret_cast<const void*>(out_a), sizeof(val_a));
+		Require(val_a == 0x1111aaaau, "rewind defer case 1: post-rewind write did not complete after release");
+	}
+
+	{
+		gpu.WaitForIdle();
+		const auto label_1 = base_addr + 0x19000u;
+		const auto out_1   = base_addr + 0x19008u;
+		const auto out_2   = base_addr + 0x19010u;
+		std::memset(reinterpret_cast<void*>(label_1), 0, 24u);
+
+		std::vector<uint32_t> cmd_1;
+		AppendDmaFill(cmd_1, scratch_addr, 0x33003300u, 64u);
+		AppendReleaseMem64(cmd_1, label_1, 0xc3c3c3c300000003ull);
+		const size_t ctrl_1_idx = cmd_1.size() + 1u;
+		cmd_1.push_back(KYTY_PM4(2, Pm4::IT_REWIND, 0));
+		cmd_1.push_back(0u);
+		AppendWriteData32(cmd_1, out_1, 0x2222bbbbu);
+
+		std::vector<uint32_t> cmd_2;
+		AppendWriteData32(cmd_2, out_2, 0x3333ccccu);
+
+		bool held = false;
+		ScopeExit cleanup {[&] {
+			if (held) gpu.ReleaseSubmissions();
+			std::atomic_ref<uint32_t>(cmd_1[ctrl_1_idx]).store(0x80000000u, std::memory_order_release);
+			gpu.WaitForIdle();
+		}};
+		Require(gpu.HoldSubmissions(5000), "rewind defer case 2: failed to hold submissions");
+		held                    = true;
+		const auto flush_before = gpu.LatestFlushSequence();
+		gpu.Submit(cmd_1);
+		gpu.Submit(cmd_2);
+		held = false;
+		gpu.ReleaseSubmissions();
+
+		Require(WaitUntil([&] { return gpu.LatestFlushSequence() > flush_before; }, 5000),
+		        "rewind defer case 2: blocked submission with same-queue successor suppressed flush");
+		const bool label_landed = WaitUntil(
+		    [&] { return label_eq(label_1, 0xc3c3c3c300000003ull); }, 5000);
+		Require(label_landed, "rewind defer case 2: same-queue successor blocked pre-rewind label publication");
+
+		std::atomic_ref<uint32_t>(cmd_1[ctrl_1_idx]).store(0x80000000u, std::memory_order_release);
+		SettleLabels(renderer);
+		uint32_t val_1 = 0;
+		uint32_t val_2 = 0;
+		std::memcpy(&val_1, reinterpret_cast<const void*>(out_1), sizeof(val_1));
+		std::memcpy(&val_2, reinterpret_cast<const void*>(out_2), sizeof(val_2));
+		Require(val_1 == 0x2222bbbbu && val_2 == 0x3333ccccu,
+		        "rewind defer case 2: queued same-queue submissions did not finish after release");
+	}
+
+	{
+		align_to_gfx();
+		const auto label_q0 = base_addr + 0x19800u;
+		const auto out_q0   = base_addr + 0x19808u;
+		std::memset(reinterpret_cast<void*>(label_q0), 0, 16u);
+
+		std::vector<uint32_t> cmd_q0;
+		AppendDmaFill(cmd_q0, scratch_addr, 0x44004400u, 64u);
+		AppendReleaseMem64(cmd_q0, label_q0, 0xd4d4d4d400000004ull);
+		const size_t ctrl_q0_idx = cmd_q0.size() + 1u;
+		cmd_q0.push_back(KYTY_PM4(2, Pm4::IT_REWIND, 0));
+		cmd_q0.push_back(0u);
+		AppendWriteData32(cmd_q0, out_q0, 0x4444ddddu);
+
+		std::vector<uint32_t> cmd_q1;
+		AppendDmaFill(cmd_q1, scratch_addr + 128u, 0x55005500u, 64u);
+
+		std::atomic_bool stop_q1 {false};
+		std::thread      producer_q1;
+		bool             held = false;
+		ScopeExit cleanup {[&] {
+			stop_q1.store(true, std::memory_order_release);
+			if (held) gpu.ReleaseSubmissions();
+			if (producer_q1.joinable()) producer_q1.join();
+			std::atomic_ref<uint32_t>(cmd_q0[ctrl_q0_idx]).store(0x80000000u, std::memory_order_release);
+			gpu.WaitForIdle();
+		}};
+		Require(gpu.HoldSubmissions(5000), "rewind defer case 3: failed to hold submissions");
+		held                    = true;
+		const auto flush_before = gpu.LatestFlushSequence();
+		gpu.Submit(cmd_q0);
+		for (uint32_t i = 0; i < 16u; ++i) {
+			gpu.SubmitCompute(0x20, cmd_q1);
+		}
+		producer_q1 = std::thread([&] {
+			uint32_t sent = 0;
+			while (!stop_q1.load(std::memory_order_acquire) && sent < 200u) {
+				gpu.SubmitCompute(0x20, cmd_q1);
+				++sent;
+				std::this_thread::sleep_for(std::chrono::microseconds(50));
+			}
+		});
+		held = false;
+		gpu.ReleaseSubmissions();
+
+		Require(WaitUntil([&] { return gpu.LatestFlushSequence() > flush_before; }, 5000),
+		        "rewind defer case 3: sustained second queue suppressed flush indefinitely");
+		const bool q0_label_landed = WaitUntil(
+		    [&] { return label_eq(label_q0, 0xd4d4d4d400000004ull); }, 5000);
+		Require(q0_label_landed, "rewind defer case 3: pre-rewind label stalled under sustained second-queue work");
+
+		stop_q1.store(true, std::memory_order_release);
+		producer_q1.join();
+		std::atomic_ref<uint32_t>(cmd_q0[ctrl_q0_idx]).store(0x80000000u, std::memory_order_release);
+		SettleLabels(renderer);
+		uint32_t val_q0 = 0;
+		std::memcpy(&val_q0, reinterpret_cast<const void*>(out_q0), sizeof(val_q0));
+		Require(val_q0 == 0x4444ddddu, "rewind defer case 3: blocked IT_REWIND write failed after release");
+	}
 }
 
 }

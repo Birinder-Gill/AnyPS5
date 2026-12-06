@@ -2527,11 +2527,41 @@ bool GuestGpu::OtherQueueWaitsOn(uint64_t address, uint64_t size) const {
 	return false;
 }
 
-bool GuestGpu::HasReadyCommands() {
+bool GuestGpu::HasReadyCommands(std::optional<uint32_t> exclude_queue) {
 	Common::LockGuard lock(m_queue_mutex);
-	return std::ranges::any_of(m_queues, [](const auto& queue) {
-		return !queue.empty() && !queue.front().blocked && queue.front().type == SubmissionType::Commands;
-	});
+	for (uint32_t id = 0; id < QueueCount; ++id) {
+		if (exclude_queue && id == *exclude_queue) {
+			continue;
+		}
+		const auto& queue = m_queues[id];
+		if (!queue.empty() && !queue.front().blocked && queue.front().type == SubmissionType::Commands) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void GuestGpu::ResetDeferredFlush() noexcept {
+	m_deferred_flush_count    = 0;
+	m_deferred_flush_start_ns = 0;
+}
+
+bool GuestGpu::CanDeferFlush(bool has_ready) noexcept {
+	constexpr uint32_t MaxDeferredFlushes = 8;
+	constexpr int64_t  MaxDeferredFlushNs = 1'000'000;
+	if (!has_ready) {
+		return false;
+	}
+	const auto now = Common::SteadyNs();
+	if (m_deferred_flush_count == 0) {
+		m_deferred_flush_start_ns = now;
+	}
+	if (m_deferred_flush_count >= MaxDeferredFlushes ||
+	    now - m_deferred_flush_start_ns >= MaxDeferredFlushNs) {
+		return false;
+	}
+	++m_deferred_flush_count;
+	return true;
 }
 
 bool GuestGpu::Process(Submission& submission) {
@@ -2564,15 +2594,34 @@ bool GuestGpu::Process(Submission& submission) {
 			    (!execution.m_buffer_stack.empty() && execution.m_buffer_stack.back().fetch_sequence != 0);
 			const bool waiting_on_host = execution.m_wait_probe &&
 			    execution.m_wait_probe->result.load(std::memory_order_acquire) == Pm4Execution::WaitResult::Failed;
+			const bool waiting_on_rewind = !complete && execution.m_current_opcode == Pm4::IT_REWIND;
 			if (waiting_on_host && execution.m_wait_probe->flushed_sample &&
 			    ProgressEpoch() == execution.m_wait_probe->sampled_progress_epoch) {
 				m_batch_open = false;
+				ResetDeferredFlush();
 			}
-			if (m_batch_open && !submission.yielded &&
-			    ((!waiting_for_sample && (!complete || !HasReadyCommands())) ||
-			     (waiting_on_host && !HasReadyCommands()))) {
-				cp.BufferFlush(!complete);
-				m_batch_open = false;
+			const bool deferred_active = m_deferred_flush_count != 0;
+			if (m_batch_open) {
+				const bool can_defer_blocked = waiting_on_host || waiting_on_rewind;
+				const bool ready =
+				    HasReadyCommands(complete ? std::nullopt : std::optional<uint32_t> {m_current_queue});
+				bool flush = false;
+				if (submission.yielded) {
+					flush = deferred_active && !CanDeferFlush(true);
+				} else if (!waiting_for_sample && !complete && !waiting_on_rewind) {
+					flush = true;
+				} else if ((!waiting_for_sample && complete) || can_defer_blocked) {
+					if (deferred_active || can_defer_blocked) {
+						flush = !CanDeferFlush(ready);
+					} else {
+						flush = !ready;
+					}
+				}
+				if (flush) {
+					cp.BufferFlush(!complete || deferred_active);
+					m_batch_open = false;
+					ResetDeferredFlush();
+				}
 			}
 #if defined(ANYPS5_KYTY)
 			if (submission.execution.MadeProgress()) {
@@ -2584,6 +2633,8 @@ bool GuestGpu::Process(Submission& submission) {
 					    range.begin, range.end - range.begin, submission.wait_flushed);
 					if (newest != 0) {
 						cp.BufferFlush();
+						m_batch_open = false;
+						ResetDeferredFlush();
 						submission.wait_flushed = newest;
 					}
 				}
@@ -2610,6 +2661,7 @@ bool GuestGpu::Process(Submission& submission) {
 #endif
 			cp.BufferFlush();
 			m_batch_open = false;
+			ResetDeferredFlush();
 			cp.Reset();
 			break;
 	}
