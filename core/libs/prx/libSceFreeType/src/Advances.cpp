@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/libSceFreeType.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -67,10 +68,11 @@ int GetAdvances(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, st
     }
     if (!GuestBufferWritable(advances, guestBytes)) return FT_Err_Invalid_Argument;
 
-    std::vector<FT_Fixed> values(count);
-    std::vector<FT_Fixed> repeat;
+    SmallBuffer<FT_Fixed, 64> values;
+    SmallBuffer<FT_Fixed, 64> repeat;
     if constexpr (sizeof(FT_Fixed) == sizeof(std::int64_t)) {
-        if (!CopyGuestIn(values.data(), advances, guestBytes)) return FT_Err_Invalid_Argument;
+        values.ResizeUninitialized(count);
+        if (!CopyGuestIn(values.Data(), advances, guestBytes)) return FT_Err_Invalid_Argument;
     }
     const auto query = [&](std::int32_t loadFlags) {
         const auto run = [&](FT_Fixed* output) {
@@ -78,12 +80,12 @@ int GetAdvances(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, st
                           : FT_Get_Advances(owner->host, start, count, loadFlags, output);
         };
         if constexpr (sizeof(FT_Fixed) == sizeof(std::int64_t)) {
-            return run(values.data());
+            return run(values.Data());
         } else {
-            values.assign(count, 0);
-            repeat.assign(count, 1);
-            const FT_Error result = run(values.data());
-            if (run(repeat.data()) != result) throw std::runtime_error("FreeType advance query: native query is not repeatable");
+            values.Assign(count, 0);
+            repeat.Assign(count, 1);
+            const FT_Error result = run(values.Data());
+            if (run(repeat.Data()) != result) throw std::runtime_error("FreeType advance query: native query is not repeatable");
             return result;
         }
     };
@@ -94,7 +96,8 @@ int GetAdvances(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, st
             error = query(flags);
             syncSlot = true;
         } else {
-            std::vector<std::int64_t> loaded(count);
+            SmallBuffer<std::int64_t, 64> loaded;
+            loaded.ResizeUninitialized(count);
             const std::int64_t factor = (flags & FT_LOAD_NO_SCALE) ? 1 : 1024;
             std::uint32_t written = 0;
             for (; written < count; ++written) {
@@ -104,7 +107,7 @@ int GetAdvances(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, st
                 loaded[written] = static_cast<std::int64_t>((flags & FT_LOAD_VERTICAL_LAYOUT) ? advance.y : advance.x) * factor;
             }
             SyncSlot(*owner);
-            if (written != 0 && !CopyGuestOut(advances, loaded.data(), static_cast<std::size_t>(written) * sizeof(std::int64_t))) {
+            if (written != 0 && !CopyGuestOut(advances, loaded.Data(), static_cast<std::size_t>(written) * sizeof(std::int64_t))) {
                 return FT_Err_Invalid_Argument;
             }
             return error;
@@ -112,19 +115,20 @@ int GetAdvances(GuestFaceRec* face, std::uint32_t start, std::uint32_t count, st
     }
     if (syncSlot) SyncSlot(*owner);
     if constexpr (sizeof(FT_Fixed) == sizeof(std::int64_t)) {
-        if (!CopyGuestOut(advances, values.data(), guestBytes)) return FT_Err_Invalid_Argument;
+        if (!CopyGuestOut(advances, values.Data(), guestBytes)) return FT_Err_Invalid_Argument;
     } else {
         bool updated = false;
         for (std::uint32_t index = 0; index < count && !updated; ++index) {
             updated = values[index] == repeat[index];
         }
         if (updated) {
-            std::vector<std::int64_t> guestAdvances(count);
-            if (!CopyGuestIn(guestAdvances.data(), advances, guestBytes)) return FT_Err_Invalid_Argument;
+            SmallBuffer<std::int64_t, 64> guestAdvances;
+            guestAdvances.ResizeUninitialized(count);
+            if (!CopyGuestIn(guestAdvances.Data(), advances, guestBytes)) return FT_Err_Invalid_Argument;
             for (std::uint32_t index = 0; index < count; ++index) {
                 if (values[index] == repeat[index]) guestAdvances[index] = values[index];
             }
-            if (!CopyGuestOut(advances, guestAdvances.data(), guestBytes)) return FT_Err_Invalid_Argument;
+            if (!CopyGuestOut(advances, guestAdvances.Data(), guestBytes)) return FT_Err_Invalid_Argument;
         }
     }
     return error;

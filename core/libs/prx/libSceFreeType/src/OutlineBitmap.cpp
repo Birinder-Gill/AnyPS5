@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -9,7 +10,6 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <vector>
 
 using namespace FreeType;
 
@@ -31,12 +31,12 @@ int APS5_VABI FreeTypeOutlineGetBitmap_nid_no_patch(GuestLibrary* library, Guest
     if (!bitmap) return FT_Outline_Get_Bitmap(host, nullptr, nullptr);
     const FT_Bitmap target{bitmap->rows, bitmap->width, bitmap->pitch, bitmap->buffer, bitmap->num_grays, bitmap->pixel_mode, bitmap->palette_mode, bitmap->palette};
     if (!outline) return FT_Outline_Get_Bitmap(host, nullptr, &target);
-    std::vector<FT_Vector> points;
-    points.reserve(outline->n_points);
+    SmallBuffer<FT_Vector, 128> points;
+    points.ResizeUninitialized(outline->n_points);
     for (std::size_t index = 0; index < outline->n_points; ++index) {
-        points.push_back({HostCoordinate(outline->points[index].x), HostCoordinate(outline->points[index].y)});
+        points[index] = {HostCoordinate(outline->points[index].x), HostCoordinate(outline->points[index].y)};
     }
-    FT_Outline native{outline->n_contours, outline->n_points, points.data(), outline->tags, outline->contours, outline->flags};
+    FT_Outline native{outline->n_contours, outline->n_points, points.Data(), outline->tags, outline->contours, outline->flags};
     const std::size_t pitch = static_cast<std::size_t>(bitmap->pitch < 0 ? -static_cast<std::int64_t>(bitmap->pitch) : bitmap->pitch);
     GuestArena::HostWrite write(bitmap->buffer, bitmap->buffer ? pitch * bitmap->rows : 0);
     return FT_Outline_Get_Bitmap(host, &native, &target);
