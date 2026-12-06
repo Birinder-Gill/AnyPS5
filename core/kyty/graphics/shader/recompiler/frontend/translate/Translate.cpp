@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <unordered_map>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
@@ -1039,24 +1038,56 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	entry.start_pc = entry.end_pc = cfg.blocks.front().start_pc;
 	entry.terminator.kind         = CFG::TerminatorKind::Branch;
 
-	std::unordered_map<uint32_t, IR::Block*> blocks_by_id;
-	blocks_by_id.reserve(cfg.blocks.size());
+	const bool              use_dense = max_id <= cfg.blocks.size() * 4u + 256u;
+	std::vector<IR::Block*> dense_blocks;
+	std::vector<std::pair<uint32_t, IR::Block*>> sparse_blocks;
+	if (use_dense) {
+		dense_blocks.assign(static_cast<size_t>(max_id) + 1u, nullptr);
+	} else {
+		sparse_blocks.reserve(cfg.blocks.size());
+	}
 	for (const auto& source: cfg.blocks) {
 		auto& block = *result.block_storage.emplace_back(std::make_unique<IR::Block>());
-		if (!blocks_by_id.emplace(source.id, &block).second) {
-			EXIT("CFG contains duplicate block id %u", source.id);
+		if (use_dense) {
+			if (dense_blocks[source.id] != nullptr) {
+				EXIT("CFG contains duplicate block id %u", source.id);
+			}
+			dense_blocks[source.id] = &block;
+		} else {
+			sparse_blocks.emplace_back(source.id, &block);
 		}
 		result.blocks.push_back(&block);
 		block.id       = source.id;
 		block.start_pc = source.start_pc;
 		block.end_pc   = source.end_pc;
 	}
+	if (!use_dense) {
+		std::ranges::sort(sparse_blocks, {}, &std::pair<uint32_t, IR::Block*>::first);
+		for (size_t i = 1; i < sparse_blocks.size(); ++i) {
+			if (sparse_blocks[i].first == sparse_blocks[i - 1u].first) {
+				EXIT("CFG contains duplicate block id %u", sparse_blocks[i].first);
+			}
+		}
+	}
+	const auto find_block = [&](uint32_t id) -> IR::Block* {
+		if (use_dense) {
+			return id <= max_id ? dense_blocks[id] : nullptr;
+		}
+		const auto it =
+		    std::ranges::lower_bound(sparse_blocks, id, {}, &std::pair<uint32_t, IR::Block*>::first);
+		return it != sparse_blocks.end() && it->first == id ? it->second : nullptr;
+	};
+	const auto require_block = [&](uint32_t id) -> IR::Block* {
+		IR::Block* block = find_block(id);
+		EXIT_IF(block == nullptr);
+		return block;
+	};
 	const auto target_block = [&](uint32_t id) -> IR::Block* {
-		return id == UINT32_MAX ? nullptr : blocks_by_id.at(id);
+		return id == UINT32_MAX ? nullptr : require_block(id);
 	};
 	entry.terminator.true_block = target_block(cfg.blocks.front().id);
 	for (const auto& source: cfg.blocks) {
-		auto&       block               = *blocks_by_id.at(source.id);
+		auto&       block               = *require_block(source.id);
 		const auto& term                = source.terminator;
 		block.terminator.kind           = term.kind;
 		block.terminator.true_block     = target_block(term.true_block);
@@ -1077,11 +1108,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			block.terminator.cases.push_back({values[index], target_block(targets[index])});
 		}
 		for (const auto successor: source.successors) {
-			const auto target = blocks_by_id.find(successor);
-			if (target == blocks_by_id.end()) {
+			IR::Block* target = find_block(successor);
+			if (target == nullptr) {
 				EXIT("CFG block %u has unknown successor %u", source.id, successor);
 			}
-			block.AddBranch(target->second);
+			block.AddBranch(target);
 		}
 	}
 	{
@@ -1425,7 +1456,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	const bool flush_f32_inputs = options.stage == ShaderType::Compute &&
 	                              (options.input_info.compute->float_mode & 0x10u) == 0;
 	for (const auto& cfg_block: cfg.blocks) {
-		auto*      block = blocks_by_id.at(cfg_block.id);
+		auto*      block = require_block(cfg_block.id);
 		Translator translator(result, block, vector_limit, lane_spills, flush_f32_inputs,
 		                      options.stage == ShaderType::Compute);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
@@ -1433,11 +1464,13 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
 				continue;
 			}
-			const auto literal = std::ranges::lower_bound(decoded.runtime_literals, instruction.pc, {},
-			                                              &Decoder::RuntimeLiteral::pc);
 			translator.runtime_word.reset();
-			if (literal != decoded.runtime_literals.end() && literal->pc == instruction.pc) {
-				translator.runtime_word = literal->word;
+			if (!decoded.runtime_literals.empty()) {
+				const auto literal = std::ranges::lower_bound(decoded.runtime_literals, instruction.pc, {},
+				                                              &Decoder::RuntimeLiteral::pc);
+				if (literal != decoded.runtime_literals.end() && literal->pc == instruction.pc) {
+					translator.runtime_word = literal->word;
+				}
 			}
 			translator.TranslateInstruction(instruction);
 		}

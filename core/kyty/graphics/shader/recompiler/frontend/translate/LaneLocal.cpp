@@ -7,8 +7,9 @@
 #include <bit>
 #include <bitset>
 #include <deque>
+#include <limits>
 #include <string_view>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Frontend {
@@ -277,11 +278,11 @@ public:
 	bool Run(std::string* reason) {
 		const auto& blocks = m_cfg.blocks;
 		if (blocks.empty() || m_cfg.irreducible) return Refuse(reason, "control flow");
-		for (size_t i = 0; i < blocks.size(); ++i) m_index_of[blocks[i].id] = i;
+		BuildBlockIndex(blocks);
 		std::vector<State> in(blocks.size());
 		std::vector<bool>  reached(blocks.size(), false);
-		size_t             entry = 0;
-		if (const auto found = m_index_of.find(m_cfg.entry_block); found != m_index_of.end()) entry = found->second;
+		size_t             entry = FindBlockIndex(m_cfg.entry_block);
+		if (entry == NoBlock) entry = 0;
 		in[entry].mask.set(ExecLo).set(ExecHi);
 		reached[entry] = true;
 		std::deque<size_t> work {entry};
@@ -296,9 +297,8 @@ public:
 			for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i)
 				Transfer(m_program.instructions[i], state);
 			for (const auto successor_id: blocks[block].successors) {
-				const auto found = m_index_of.find(successor_id);
-				if (found == m_index_of.end()) continue;
-				const auto successor = found->second;
+				const auto successor = FindBlockIndex(successor_id);
+				if (successor == NoBlock) continue;
 				State      edge      = OnEdge(blocks[block].terminator, successor_id, state);
 				if (reached[successor]) {
 					State merged = in[successor];
@@ -866,7 +866,7 @@ private:
 		std::vector<std::vector<size_t>> successors(count);
 		for (size_t b = 0; b < count; ++b)
 			for (const auto id: blocks[b].successors)
-				if (const auto found = m_index_of.find(id); found != m_index_of.end()) successors[b].push_back(found->second);
+				if (const auto idx = FindBlockIndex(id); idx != NoBlock) successors[b].push_back(idx);
 		std::vector<Scalars> use(count), def(count), live_in(count);
 		for (size_t b = 0; b < count; ++b)
 			for (auto i = blocks[b].inst_begin; i < blocks[b].inst_end; ++i) {
@@ -921,11 +921,11 @@ private:
 				case CFG::BranchCondition::VccNonZero: vcc = true; break;
 				default: continue;
 			}
-			const auto half_way = m_index_of.find(zero_taken ? terminator.true_block : terminator.false_block);
-			const auto wave_way = m_index_of.find(zero_taken ? terminator.false_block : terminator.true_block);
-			if (half_way == m_index_of.end() || wave_way == m_index_of.end()) return Refuse(reason, "control flow");
-			std::vector<bool> common = post[half_way->second];
-			for (size_t k = 0; k < count; ++k) common[k] = common[k] && post[wave_way->second][k];
+			const auto half_way = FindBlockIndex(zero_taken ? terminator.true_block : terminator.false_block);
+			const auto wave_way = FindBlockIndex(zero_taken ? terminator.false_block : terminator.true_block);
+			if (half_way == NoBlock || wave_way == NoBlock) return Refuse(reason, "control flow");
+			std::vector<bool> common = post[half_way];
+			for (size_t k = 0; k < count; ++k) common[k] = common[k] && post[wave_way][k];
 			const auto members = static_cast<size_t>(std::ranges::count(common, true));
 			size_t     merge   = count;
 			for (size_t k = 0; k < count && merge == count; ++k)
@@ -937,8 +937,8 @@ private:
 			for (int r = 0; r < M0; r += 2)
 				if (PairFacts(r, out[b]).within) entry[r] = entry[r + 1] = Sym::Zero;
 			Syms half, wave;
-			if (!Ways(half_way->second, merge, entry, successors, half, reason) ||
-			    !Ways(wave_way->second, merge, entry, successors, wave, reason))
+			if (!Ways(half_way, merge, entry, successors, half, reason) ||
+			    !Ways(wave_way, merge, entry, successors, wave, reason))
 				return false;
 			if (merge == count) continue;
 			std::string escaping;
@@ -1000,9 +1000,42 @@ private:
 		return false;
 	}
 
-	const Decoder::Program&              m_program;
-	const CFG::Graph&                    m_cfg;
-	std::unordered_map<uint32_t, size_t> m_index_of;
+	static constexpr size_t NoBlock = std::numeric_limits<size_t>::max();
+
+	void BuildBlockIndex(const std::vector<CFG::BasicBlock>& blocks) {
+		uint32_t max_id = 0;
+		for (const auto& block: blocks) {
+			max_id = std::max(max_id, block.id);
+		}
+		if (max_id <= blocks.size() * 4u + 256u) {
+			m_dense_index.assign(static_cast<size_t>(max_id) + 1u, NoBlock);
+			for (size_t i = 0; i < blocks.size(); ++i) {
+				m_dense_index[blocks[i].id] = i;
+			}
+			m_sparse_index.clear();
+		} else {
+			m_dense_index.clear();
+			m_sparse_index.reserve(blocks.size());
+			for (size_t i = 0; i < blocks.size(); ++i) {
+				m_sparse_index.emplace_back(blocks[i].id, i);
+			}
+			std::ranges::sort(m_sparse_index, {}, &std::pair<uint32_t, size_t>::first);
+		}
+	}
+
+	[[nodiscard]] size_t FindBlockIndex(uint32_t id) const {
+		if (!m_dense_index.empty()) {
+			return id < m_dense_index.size() ? m_dense_index[id] : NoBlock;
+		}
+		const auto it =
+		    std::ranges::lower_bound(m_sparse_index, id, {}, &std::pair<uint32_t, size_t>::first);
+		return it != m_sparse_index.end() && it->first == id ? it->second : NoBlock;
+	}
+
+	const Decoder::Program&                 m_program;
+	const CFG::Graph&                       m_cfg;
+	std::vector<size_t>                     m_dense_index;
+	std::vector<std::pair<uint32_t, size_t>> m_sparse_index;
 };
 
 }
