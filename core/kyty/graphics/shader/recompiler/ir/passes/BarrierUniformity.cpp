@@ -6,9 +6,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -17,34 +16,69 @@ namespace {
 
 constexpr size_t NoBlock = std::numeric_limits<size_t>::max();
 
-bool Contains(const std::vector<uint64_t>& bits, size_t index) {
+bool Contains(const uint64_t* bits, size_t index) {
 	return (bits[index / 64u] & (uint64_t {1} << (index % 64u))) != 0;
 }
 
-void Include(std::vector<uint64_t>& bits, size_t index) {
+void Include(uint64_t* bits, size_t index) {
 	bits[index / 64u] |= uint64_t {1} << (index % 64u);
 }
 
-size_t ImmediatePostdominator(const std::vector<std::vector<uint64_t>>& postdom, size_t block) {
-	const auto count = postdom.size();
-	size_t     best  = NoBlock;
-	uint32_t   depth = 0;
+size_t ImmediatePostdominator(const std::vector<uint64_t>& postdom, size_t count, size_t words,
+                              size_t block) {
+	const uint64_t* row   = postdom.data() + block * words;
+	size_t          best  = NoBlock;
+	uint32_t        depth = 0;
 	for (size_t candidate = 0; candidate < count; candidate++) {
-		if (candidate == block || !Contains(postdom[block], candidate)) continue;
-		uint32_t candidate_depth = 0;
-		for (const auto word: postdom[candidate]) candidate_depth += std::popcount(word);
+		if (candidate == block || !Contains(row, candidate)) continue;
+		const uint64_t* cand_row        = postdom.data() + candidate * words;
+		uint32_t        candidate_depth = 0;
+		for (size_t w = 0; w < words; w++) candidate_depth += std::popcount(cand_row[w]);
 		if (candidate_depth > depth) {
 			best  = candidate;
 			depth = candidate_depth;
 		}
 	}
 	if (best == NoBlock) return NoBlock;
+	const uint64_t* best_row = postdom.data() + best * words;
 	for (size_t other = 0; other < count; other++) {
-		if (other != block && other != best && Contains(postdom[block], other) &&
-		    !Contains(postdom[best], other)) return NoBlock;
+		if (other != block && other != best && Contains(row, other) && !Contains(best_row, other)) {
+			return NoBlock;
+		}
 	}
 	return best;
 }
+
+struct BlockIndexMap {
+	std::vector<std::pair<const Block*, size_t>> slots;
+	size_t                                       mask = 0;
+
+	static size_t HashPtr(const Block* ptr) {
+		const uintptr_t x = reinterpret_cast<uintptr_t>(ptr);
+		return static_cast<size_t>((x >> 4u) ^ (x >> 17u));
+	}
+
+	explicit BlockIndexMap(const BlockList& blocks) {
+		size_t cap = 16;
+		while (cap < blocks.size() * 2u) cap *= 2u;
+		slots.assign(cap, {nullptr, NoBlock});
+		mask = cap - 1u;
+		for (size_t i = 0; i < blocks.size(); i++) {
+			size_t pos = HashPtr(blocks[i]) & mask;
+			while (slots[pos].first != nullptr) pos = (pos + 1u) & mask;
+			slots[pos] = {blocks[i], i};
+		}
+	}
+
+	size_t Find(const Block* ptr) const {
+		size_t pos = HashPtr(ptr) & mask;
+		while (slots[pos].first != nullptr) {
+			if (slots[pos].first == ptr) return slots[pos].second;
+			pos = (pos + 1u) & mask;
+		}
+		return NoBlock;
+	}
+};
 
 }
 
@@ -73,10 +107,6 @@ void DiagnoseBarrierUniformity(const Decoder::Program& decoded, const CFG::Graph
 	const size_t block_count = program.blocks.size();
 	if (block_count == 0) return;
 	const size_t exit = block_count;
-	std::unordered_map<uint32_t, const CFG::BasicBlock*> cfg_blocks;
-	for (const auto& block: cfg.blocks) cfg_blocks.emplace(block.id, &block);
-	std::unordered_map<const Block*, size_t> block_indices;
-	for (size_t index = 0; index < block_count; index++) block_indices.emplace(program.blocks[index], index);
 
 	std::vector<std::vector<uint32_t>> barrier_pcs(block_count);
 	bool                               has_barrier = false;
@@ -85,9 +115,14 @@ void DiagnoseBarrierUniformity(const Decoder::Program& decoded, const CFG::Graph
 		if (std::ranges::none_of(*block, [](const Inst& inst) {
 			return inst.GetOpcode() == ValueOpcode::Barrier;
 		})) continue;
-		const auto found = cfg_blocks.find(block->id);
-		if (found == cfg_blocks.end()) continue;
-		const auto* source = found->second;
+		const CFG::BasicBlock* source = nullptr;
+		for (const auto& cfg_block: cfg.blocks) {
+			if (cfg_block.id == block->id) {
+				source = &cfg_block;
+				break;
+			}
+		}
+		if (source == nullptr) continue;
 		for (size_t at = source->inst_begin; at < source->inst_end && at < decoded.instructions.size(); at++) {
 			const auto& inst = decoded.instructions[at];
 			if (inst.opcode == Decoder::Opcode::S_BARRIER) barrier_pcs[index].push_back(inst.pc);
@@ -96,12 +131,13 @@ void DiagnoseBarrierUniformity(const Decoder::Program& decoded, const CFG::Graph
 	}
 	if (!has_barrier) return;
 
+	const BlockIndexMap              block_indices(program.blocks);
 	std::vector<std::vector<size_t>> successors(block_count + 1u);
 	std::vector<std::vector<size_t>> predecessors(block_count + 1u);
 	for (size_t index = 0; index < block_count; index++) {
 		for (const auto* successor: program.blocks[index]->ImmSuccessors()) {
-			const auto found = block_indices.find(successor);
-			if (found != block_indices.end()) successors[index].push_back(found->second);
+			const auto found = block_indices.Find(successor);
+			if (found != NoBlock) successors[index].push_back(found);
 		}
 		if (successors[index].empty()) successors[index].push_back(exit);
 		for (const auto successor: successors[index]) predecessors[successor].push_back(index);
@@ -160,27 +196,35 @@ void DiagnoseBarrierUniformity(const Decoder::Program& decoded, const CFG::Graph
 			for (const auto predecessor: predecessors[block]) work.push_back(predecessor);
 		}
 
-		const size_t words = (block_count + 1u + 63u) / 64u;
-		std::vector<uint64_t> all(words, UINT64_MAX);
-		all.back() &= UINT64_MAX >> (words * 64u - block_count - 1u);
-		std::vector<std::vector<uint64_t>> postdom(block_count + 1u, all);
-		postdom[exit].assign(words, 0);
-		Include(postdom[exit], exit);
+		const size_t         words      = (block_count + 1u + 63u) / 64u;
+		const uint64_t       last_mask  = UINT64_MAX >> (words * 64u - block_count - 1u);
+		std::vector<uint64_t> postdom((block_count + 1u) * words, UINT64_MAX);
+		for (size_t r = 0; r <= block_count; r++) {
+			postdom[r * words + words - 1u] = last_mask;
+		}
+		uint64_t* exit_row = postdom.data() + exit * words;
+		std::memset(exit_row, 0, words * sizeof(uint64_t));
+		Include(exit_row, exit);
+		std::vector<uint64_t> next(words);
 		for (bool changed = true; changed;) {
 			changed = false;
 			for (size_t index = block_count; index-- > 0;) {
 				if (can_exit[index] == 0) continue;
-				auto next = postdom[successors[index].front()];
+				const uint64_t* first_row = postdom.data() + successors[index].front() * words;
+				std::memcpy(next.data(), first_row, words * sizeof(uint64_t));
 				for (size_t successor = 1; successor < successors[index].size(); successor++) {
-					for (size_t word = 0; word < words; word++) next[word] &= postdom[successors[index][successor]][word];
+					const uint64_t* succ_row = postdom.data() + successors[index][successor] * words;
+					for (size_t word = 0; word < words; word++) next[word] &= succ_row[word];
 				}
-				Include(next, index);
-				if (next == postdom[index]) continue;
-				postdom[index] = std::move(next);
+				Include(next.data(), index);
+				uint64_t* cur_row = postdom.data() + index * words;
+				if (std::memcmp(next.data(), cur_row, words * sizeof(uint64_t)) == 0) continue;
+				std::memcpy(cur_row, next.data(), words * sizeof(uint64_t));
 				changed = true;
 			}
 		}
 
+		std::vector<uint8_t> visited(block_count + 1u);
 		for (size_t index = 0; index < block_count; index++) {
 			if (reachable[index] == 0) continue;
 			const auto* block = program.blocks[index];
@@ -188,8 +232,9 @@ void DiagnoseBarrierUniformity(const Decoder::Program& decoded, const CFG::Graph
 			    successors[index].size() < 2u) continue;
 			const auto condition = block->condition.Resolve();
 			if (condition.IsImmediate() && condition.GetType() == Type::U1) continue;
-			const auto stop = can_reach_nonexit[index] != 0 ? NoBlock : ImmediatePostdominator(postdom, index);
-			std::vector<uint8_t> visited(block_count + 1u);
+			const auto stop = can_reach_nonexit[index] != 0
+			                      ? NoBlock : ImmediatePostdominator(postdom, block_count + 1u, words, index);
+			std::fill(visited.begin(), visited.end(), uint8_t {0});
 			work = successors[index];
 			while (!work.empty()) {
 				const auto at = work.back();
@@ -202,13 +247,13 @@ void DiagnoseBarrierUniformity(const Decoder::Program& decoded, const CFG::Graph
 		}
 	}
 
-	std::unordered_set<uint32_t> unique;
+	std::vector<uint32_t> sorted;
 	for (size_t index = 0; index < block_count; index++) {
 		if (possible[index] == 0) continue;
-		for (const auto pc: barrier_pcs[index]) unique.insert(pc);
+		for (const auto pc: barrier_pcs[index]) sorted.push_back(pc);
 	}
-	std::vector<uint32_t> sorted(unique.begin(), unique.end());
 	std::ranges::sort(sorted);
+	sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
 	for (const auto pc: sorted) {
 		Common::HackNotice::Report("possible divergent S_BARRIER", "IR::DiagnoseBarrierUniformity",
 		                           program.shader_hash, pc);
