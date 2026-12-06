@@ -3179,6 +3179,7 @@ bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t siz
 			seq = ++m_gpu_label_seq;
 			m_pending_gpu_labels.push_back({address, size, seq});
 		}
+		NotePageLabelTick(address, size);
 		*token = {
 		    .address       = address,
 		    .size          = size,
@@ -4170,7 +4171,11 @@ size_t GpuLineHash(uint64_t page) {
 }
 
 size_t GpuDwordHash(uint64_t page) {
-	return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> 50u) & ~(size_t {8} - 1u);
+	return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> 48u) & ~(size_t {8} - 1u);
+}
+
+size_t PageWriteTickHash(uint64_t page) {
+	return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> 52u);
 }
 
 }
@@ -4597,6 +4602,68 @@ bool BufferCache::NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept 
 
 bool BufferCache::NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept {
 	return GpuLinesClean(vaddr, size, false);
+}
+
+void BufferCache::NotePageWriteTick(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return;
+	}
+	constexpr uint64_t MaxPages = 64;
+	const auto         tick     = m_scheduler.CurrentTick();
+	const auto         first    = vaddr >> GpuLinePageBits;
+	const auto         last     = (vaddr + size - 1) >> GpuLinePageBits;
+	if (last - first >= MaxPages) {
+		if (m_bulk_write_tick.load(std::memory_order_relaxed) != tick) {
+			m_bulk_write_tick.store(tick, std::memory_order_release);
+		}
+		return;
+	}
+	for (auto page = first; page <= last; ++page) {
+		auto& slot = m_page_write_ticks[PageWriteTickHash(page)];
+		if (slot.load(std::memory_order_relaxed) != tick) {
+			slot.store(tick, std::memory_order_release);
+		}
+	}
+}
+
+void BufferCache::NotePageLabelTick(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return;
+	}
+	const auto tick  = m_scheduler.CurrentTick();
+	const auto first = vaddr >> GpuLinePageBits;
+	const auto last  = (vaddr + size - 1) >> GpuLinePageBits;
+	for (auto page = first; page <= last; ++page) {
+		auto& slot = m_page_label_ticks[PageWriteTickHash(page)];
+		if (slot.load(std::memory_order_relaxed) < tick) {
+			slot.store(tick, std::memory_order_release);
+		}
+	}
+}
+
+void BufferCache::NoteDeviceAddressWriteTick() noexcept {
+	const auto tick = m_scheduler.CurrentTick();
+	if (m_device_address_write_tick.load(std::memory_order_relaxed) != tick) {
+		m_device_address_write_tick.store(tick, std::memory_order_release);
+	}
+}
+
+bool BufferCache::CanRetireReplayPage(uint64_t address) const noexcept {
+	const auto submitted = m_scheduler.SubmittedTick();
+	if (m_device_address_write_tick.load(std::memory_order_acquire) > submitted ||
+	    m_bulk_write_tick.load(std::memory_order_acquire) > submitted) {
+		return false;
+	}
+	const auto page = address >> GpuLinePageBits;
+	const auto slot = PageWriteTickHash(page);
+	if (m_page_write_ticks[slot].load(std::memory_order_acquire) > submitted) {
+		return false;
+	}
+	const auto label_tick = m_page_label_ticks[slot].load(std::memory_order_acquire);
+	if (label_tick != 0 && label_tick > m_scheduler.KnownGpuTick()) {
+		return false;
+	}
+	return true;
 }
 
 void BufferCache::NoteGpuModifiedChange(uint64_t vaddr, uint64_t size, bool dirty) {

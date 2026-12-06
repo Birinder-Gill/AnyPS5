@@ -194,6 +194,11 @@ bool ReplayableGpuRead(uint64_t vaddr, uint64_t size) {
 	       !GetGpuResources().GetTextureCache().IsRegionGpuModified(vaddr, size);
 }
 
+bool CanRetireReplayedGpuRead(uint64_t vaddr) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, 1)) return true;
+	return GetGpuResources().GetBufferCache().CanRetireReplayPage(vaddr);
+}
+
 void NoteReplayedGpuRead() {
 	Graphics::BufferCache::NoteReplayedRead();
 }

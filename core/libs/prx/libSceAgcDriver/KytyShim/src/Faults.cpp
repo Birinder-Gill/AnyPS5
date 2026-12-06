@@ -138,7 +138,8 @@ bool TryReplayOnBacking(FaultContext& context, std::uint64_t address) {
     namespace Memory = Libs::LibKernel::Memory;
     if (!ReplayEnabled()) return false;
     const auto replayable = [address](std::uint64_t ea, std::uint64_t size) {
-        return Memory::ReplayableGpuRead(ea, size) && !g_replay_storm.ShouldRetire(address, SteadyNowNs);
+        return Memory::ReplayableGpuRead(ea, size) &&
+               !g_replay_storm.ShouldRetire(address, SteadyNowNs, Memory::CanRetireReplayedGpuRead);
     };
     const auto backing    = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
     if (!FaultReplay::Start(context, address, replayable, backing)) return false;
