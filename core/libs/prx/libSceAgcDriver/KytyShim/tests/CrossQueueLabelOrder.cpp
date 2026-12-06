@@ -23,8 +23,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <semaphore>
+#include <shared_mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -58,6 +60,14 @@ struct BufferCacheTestAccess {
 		std::vector<ReadbackPublication::Ticket> publications;
 		std::lock_guard lock(cache.m_readback_state_mutex);
 		return cache.FindInFlightReadback(begin, end, publications) != 0 || !publications.empty();
+	}
+	static std::unique_lock<std::shared_mutex> LockMappedRangesExclusive(RenderContext& renderer) {
+		return std::unique_lock<std::shared_mutex>(renderer.m_mapped_ranges_mutex);
+	}
+	static bool HasPendingGpuLabel(const BufferCache& cache, uint64_t seq) {
+		std::lock_guard lock(cache.m_readback_state_mutex);
+		return std::any_of(cache.m_pending_gpu_labels.begin(), cache.m_pending_gpu_labels.end(),
+		                   [seq](const BufferCache::PendingGpuLabel& entry) { return entry.seq == seq; });
 	}
 	struct ScopedMainQueueInFlight {
 		BufferCache& cache;
@@ -906,6 +916,77 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 				}
 				BufferCacheTestAccess::DiscardGpuWrites(buffers, block, Block);
 			}
+		}
+		if (failure == nullptr) {
+			const auto contended_label = block + 0xC000u;
+			*reinterpret_cast<volatile uint32_t*>(contended_label) = Sentinel;
+			(void)buffers.ObtainRange(contended_label, sizeof(Value32), true, true);
+			buffers.FillBuffer(contended_label, sizeof(Value32), FillPattern, false);
+			BufferCache::GpuLabelToken contended_token {};
+			Require(buffers.WriteGpuLabel(contended_label, &Value32, sizeof(Value32), &contended_token),
+			        "WriteGpuLabel failed for contended unmap-lock regression test");
+			const auto tick_contended = scheduler.CurrentTick();
+			scheduler.Flush();
+			WaitForTick(scheduler, tick_contended);
+			Require(BufferCacheTestAccess::HasPendingGpuLabel(buffers, contended_token.seq),
+			        "contended label token was not tracked as pending before CompleteGpuLabel");
+
+			std::binary_semaphore locked {0};
+			std::binary_semaphore release_holder {0};
+			std::binary_semaphore completed_signal {0};
+			std::thread holder([&] {
+				auto exclusive_mapped = BufferCacheTestAccess::LockMappedRangesExclusive(renderer);
+				locked.release();
+				release_holder.acquire();
+			});
+			locked.acquire();
+
+			std::thread completer([&] {
+				buffers.CompleteGpuLabel(contended_token);
+				completed_signal.release();
+			});
+			const bool did_not_block = completed_signal.try_acquire_for(std::chrono::seconds(2));
+			bool pending_after = true;
+			bool still_dirty = false;
+			uint32_t backing_while_locked = 0;
+			bool backing_untouched = false;
+			if (did_not_block) {
+				pending_after = BufferCacheTestAccess::HasPendingGpuLabel(buffers, contended_token.seq);
+				still_dirty = buffers.HasGpuDirtyBytes(contended_label, sizeof(Value32)) &&
+				              buffers.IsRegionGpuModified(contended_label, sizeof(Value32));
+				backing_untouched =
+				    Libs::LibKernel::Memory::TryReadBacking(contended_label, &backing_while_locked,
+				                                            sizeof(backing_while_locked)) &&
+				    backing_while_locked == Sentinel;
+			}
+			release_holder.release();
+			holder.join();
+			completer.join();
+
+			if (!did_not_block) {
+				failure = "CompleteGpuLabel blocked while mapped_ranges_mutex was held exclusively";
+			} else if (pending_after) {
+				failure = "CompleteGpuLabel leaked pending label entry when mapped_ranges_mutex was held";
+			} else if (!still_dirty) {
+				failure = "CompleteGpuLabel cleared GPU-modified tracking without retiring to backing memory";
+			} else if (!backing_untouched) {
+				failure = "CompleteGpuLabel wrote to backing memory while mapped_ranges_mutex was held exclusively";
+			} else {
+				const auto [verify_buf, verify_offset] = buffers.ObtainRange(contended_label, sizeof(Value32), false, false);
+				Buffer verify_download(graphics, scheduler, MemoryUsage::Download, 0,
+				                       vk::BufferUsageFlagBits::eTransferDst, sizeof(Value32));
+				verify_download.CopyFrom(scheduler.Current(), *verify_buf, verify_offset, 0, sizeof(Value32));
+				const auto tick_verify = scheduler.CurrentTick();
+				scheduler.Flush();
+				WaitForTick(scheduler, tick_verify);
+				verify_download.Invalidate(0, sizeof(Value32));
+				uint32_t readback_val = 0;
+				std::memcpy(&readback_val, verify_download.Mapped().data(), sizeof(readback_val));
+				if (readback_val != Value32) {
+					failure = "GPU buffer did not retain the GPU-written label after deferred CompleteGpuLabel";
+				}
+			}
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, contended_label, sizeof(Value32));
 		}
 		scheduler.Finish();
 		renderer.UnmapMemory(raw, Mapped);

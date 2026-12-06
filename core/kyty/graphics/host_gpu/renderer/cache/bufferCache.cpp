@@ -3199,6 +3199,13 @@ void BufferCache::CompleteGpuLabel(const GpuLabelToken& token) {
 	const auto pages_end   = Common::AlignUp(token.address + token.size, TRACKER_PAGE_SIZE);
 	bool       completed   = false;
 	{
+		auto       mapped_lock = m_resources->TryLockMappedRangesShared();
+		const bool mapped_ok   = mapped_lock.owns_lock() &&
+		                         !m_resources->UnmappedSinceLocked(token.mapping_epoch, token.address, token.size) &&
+		                         m_resources->IsMappedLocked(token.address, token.size);
+		if (!mapped_ok && mapped_lock.owns_lock()) {
+			mapped_lock.unlock();
+		}
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		const auto it = std::find_if(m_pending_gpu_labels.begin(), m_pending_gpu_labels.end(),
 		                             [&](const PendingGpuLabel& entry) {
@@ -3209,9 +3216,8 @@ void BufferCache::CompleteGpuLabel(const GpuLabelToken& token) {
 			return;
 		}
 		m_pending_gpu_labels.erase(it);
-		if (m_device_address_epoch.load(std::memory_order_acquire) != token.bda_epoch ||
-		    m_resources->UnmappedSince(token.mapping_epoch, token.address, token.size) ||
-		    !m_resources->IsMapped(token.address, token.size) ||
+		if (!mapped_ok ||
+		    m_device_address_epoch.load(std::memory_order_acquire) != token.bda_epoch ||
 		    m_texture_cache.MayHoldImages(token.address, token.size) ||
 		    InFlightReadbackTick(pages_begin, pages_end) != 0 ||
 		    !m_gpu_modified_ranges.Contains(token.address, token.size)) {
