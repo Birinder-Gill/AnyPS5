@@ -544,6 +544,33 @@ void DeferredHeapAcquisition() {
 	      "null all-zero T# in deferred heap list remains all zeroes after refresh");
 }
 
+void ManyPagesAndGenerationReset() {
+	constexpr size_t                                           PageCount = 24;
+	alignas(4096) static std::array<std::array<uint32_t, 1024>, PageCount> pages {};
+	for (size_t i = 0; i < PageCount; ++i) {
+		pages[i][0] = static_cast<uint32_t>(0x1000u + i);
+		pages[i][1] = static_cast<uint32_t>(0x2000u + i);
+	}
+	GuestReadLog log;
+	log.Clear();
+	for (size_t i = 0; i < PageCount; ++i) {
+		log.RecordLoad(reinterpret_cast<uint64_t>(&pages[i][0]), pages[i][0], IR::NoFlatSlot);
+		log.RecordLoad(reinterpret_cast<uint64_t>(&pages[i][1]), pages[i][1], IR::NoFlatSlot);
+	}
+	Check(log.StillValid() && log.Stale() == StaleRead::None,
+	      "revalidation succeeds across more than eight distinct guest pages");
+	Check(log.StillValid() && log.Stale() == StaleRead::None,
+	      "repeated revalidation succeeds across generation advances");
+	pages[19][1] ^= 0xffu;
+	Check(!log.StillValid() && log.Stale() == StaleRead::CpuWrite,
+	      "mutating a high-index page invalidates revalidation");
+	pages[19][1] ^= 0xffu;
+	log.Clear();
+	log.RecordLoad(reinterpret_cast<uint64_t>(&pages[19][1]), pages[19][1], IR::NoFlatSlot);
+	Check(log.StillValid() && log.Stale() == StaleRead::None,
+	      "revalidation after Clear accepts fresh reads on previously checked pages");
+}
+
 }
 
 extern "C" int RunKytyAheadRevalidationTest() {
@@ -556,6 +583,7 @@ extern "C" int RunKytyAheadRevalidationTest() {
 	AroundAddressOutsideReads();
 	SelfSizedHeaderWords();
 	DeferredHeapAcquisition();
+	ManyPagesAndGenerationReset();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_ahead_revalidation: %d failures\n", g_failures);
 		return 1;

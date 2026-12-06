@@ -850,7 +850,8 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 	for (auto& snapshot: resources) {
 		snapshot.gpu_flat_loads.clear();
 	}
-	auto& checked = m_checked;
+	auto&      checked = m_checked;
+	const auto gen     = m_checked_gen != 0 ? m_checked_gen : NextCheckedGen();
 	for (const auto& load: m_flat_loads) {
 		if (load.stage >= resources.size() ||
 		    uint64_t {load.slot} + load.count > resources[load.stage].flattened_srt.size()) {
@@ -862,12 +863,13 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 		                           (program != nullptr && !FlatWordsReadOnCpu(*program, load.slot, load.count)));
 #endif
 		const auto page_index = load.address >> 12u;
-		auto&      page       = checked[page_index % checked.size()];
-		if (page.page != page_index) {
-			page.page    = page_index;
-			page.owned   = Libs::LibKernel::Memory::MayFaultOnGpuRead(load.address & ~0xfffull, 4096);
-			page.backing = page.owned ? Libs::LibKernel::Memory::FindAroundBackingPage(load.address)
-			                          : nullptr;
+		auto&      page       = checked[CheckedPageSlot(page_index)];
+		if (page.gen != gen || page.page != page_index) {
+			const auto queried = Libs::LibKernel::Memory::QueryAroundBackingPage(load.address);
+			page.page          = page_index;
+			page.gen           = gen;
+			page.owned         = queried.gpu_owned;
+			page.backing       = queried.backing;
 		}
 		auto*      values = resources[load.stage].flattened_srt.data() + load.slot;
 		const auto bytes  = load.count * sizeof(uint32_t);
@@ -1129,8 +1131,8 @@ bool GuestReadLog::StillValid() const {
 		return false;
 	}
 	std::array<uint8_t, StrictCheckBytes> buffer {};
-	auto& checked = m_checked;
-	checked.fill({});
+	auto&      checked = m_checked;
+	const auto gen     = NextCheckedGen();
 	const auto refreshable = [&](const Entry& entry) {
 		if (entry.words_begin == entry.words_end || !OnlyRefreshableBitsChanged(entry)) {
 			return false;
@@ -1166,13 +1168,13 @@ bool GuestReadLog::StillValid() const {
 			bool        gpu_owned    = false;
 			const auto* page_backing = static_cast<const uint8_t*>(nullptr);
 			if (first_page == last_page) {
-				auto& page = checked[first_page % checked.size()];
-				if (page.page != first_page) {
-					page.page    = first_page;
-					page.owned   = Libs::LibKernel::Memory::MayFaultOnGpuRead(entry.address, entry.size);
-					page.backing = page.owned
-					                   ? Libs::LibKernel::Memory::FindAroundBackingPage(entry.address)
-					                   : nullptr;
+				auto& page = checked[CheckedPageSlot(first_page)];
+				if (page.gen != gen || page.page != first_page) {
+					const auto queried = Libs::LibKernel::Memory::QueryAroundBackingPage(entry.address);
+					page.page          = first_page;
+					page.gen           = gen;
+					page.owned         = queried.gpu_owned;
+					page.backing       = queried.backing;
 				}
 				gpu_owned    = page.owned;
 				page_backing = page.backing;
