@@ -804,6 +804,9 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
       m_graphics(graphics), m_scheduler(scheduler) {
 	KYTY_PROFILER_FUNCTION();
 	ImageOps::Validate(info);
+	if (const auto mapped = MapColorMetadataSubresource(info, info)) {
+		color_metadata_base = mapped->canonical_base;
+	}
 	m_cpu_dirty =
 	    !info.data.Empty() && info.metadata.compression == VideoOutCompression::Uncompressed;
 	if (info.pixel_format == vk::Format::eUndefined) {
