@@ -124,11 +124,29 @@ private:
 
     static float Convolve(const float* inputPointer, const float* k1, const float* k2, double kernelInterpolationFactor) {
         float sum1 = 0;
+        if (kernelInterpolationFactor == 0.0) {
+            for (std::size_t i = 0; i < KernelSize; i += 4) {
+                sum1 += inputPointer[i] * k1[i];
+                sum1 += inputPointer[i + 1] * k1[i + 1];
+                sum1 += inputPointer[i + 2] * k1[i + 2];
+                sum1 += inputPointer[i + 3] * k1[i + 3];
+            }
+            return sum1;
+        }
         float sum2 = 0;
-        std::size_t n = KernelSize;
-        while (n--) {
-            sum1 += *inputPointer * *k1++;
-            sum2 += *inputPointer++ * *k2++;
+        for (std::size_t i = 0; i < KernelSize; i += 4) {
+            const float x0 = inputPointer[i];
+            const float x1 = inputPointer[i + 1];
+            const float x2 = inputPointer[i + 2];
+            const float x3 = inputPointer[i + 3];
+            sum1 += x0 * k1[i];
+            sum1 += x1 * k1[i + 1];
+            sum1 += x2 * k1[i + 2];
+            sum1 += x3 * k1[i + 3];
+            sum2 += x0 * k2[i];
+            sum2 += x1 * k2[i + 1];
+            sum2 += x2 * k2[i + 2];
+            sum2 += x3 * k2[i + 3];
         }
         return static_cast<float>((1.0 - kernelInterpolationFactor) * sum1 + kernelInterpolationFactor * sum2);
     }
@@ -188,7 +206,7 @@ SincResampler* Sinc(const WebRtcPushSincResampler* push) {
 std::int16_t FloatS16ToS16(float value) {
     value = std::min(value, 32767.f);
     value = std::max(value, -32768.f);
-    return static_cast<std::int16_t>(value + std::copysign(0.5f, value));
+    return static_cast<std::int16_t>(value + (value >= 0.f ? 0.5f : -0.5f));
 }
 
 void RunCallback(WebRtcPushSincResampler* push, std::size_t frames, float* destination) {
@@ -318,15 +336,44 @@ int ResampleInterleaved(WebRtcPushResampler16* resampler, const WebRtcInterleave
     const std::size_t channels = source.numChannels;
     const std::size_t sourceFrames = source.samplesPerChannel;
     const std::size_t destinationFrames = destination.samplesPerChannel;
-    for (std::size_t channel = 0; channel < channels; ++channel) {
-        for (std::size_t frame = 0; frame < sourceFrames; ++frame)
-            resampler->source[channel * sourceFrames + frame] = source.data[frame * channels + channel];
+    if (channels == 1) {
+        ResampleInt16(resampler->resamplersBegin[0], source.data, sourceFrames, destination.data);
+        return static_cast<int>(destination.size);
+    }
+    if (channels == 2) {
+        std::int16_t* const s0 = resampler->source;
+        std::int16_t* const s1 = s0 + sourceFrames;
+        const std::int16_t* const srcData = source.data;
+        for (std::size_t frame = 0; frame < sourceFrames; ++frame) {
+            s0[frame] = srcData[2 * frame];
+            s1[frame] = srcData[2 * frame + 1];
+        }
+        std::int16_t* const d0 = resampler->destination;
+        std::int16_t* const d1 = d0 + destinationFrames;
+        ResampleInt16(resampler->resamplersBegin[0], s0, sourceFrames, d0);
+        ResampleInt16(resampler->resamplersBegin[1], s1, sourceFrames, d1);
+        std::int16_t* const dstData = destination.data;
+        for (std::size_t frame = 0; frame < destinationFrames; ++frame) {
+            dstData[2 * frame] = d0[frame];
+            dstData[2 * frame + 1] = d1[frame];
+        }
+        return static_cast<int>(destination.size);
+    }
+    const std::int16_t* const srcData = source.data;
+    std::int16_t* const scratchSrc = resampler->source;
+    for (std::size_t frame = 0; frame < sourceFrames; ++frame) {
+        const std::int16_t* const row = srcData + frame * channels;
+        for (std::size_t channel = 0; channel < channels; ++channel)
+            scratchSrc[channel * sourceFrames + frame] = row[channel];
     }
     for (std::size_t channel = 0; channel < channels; ++channel)
-        ResampleInt16(resampler->resamplersBegin[channel], resampler->source + channel * sourceFrames, sourceFrames, resampler->destination + channel * destinationFrames);
-    for (std::size_t channel = 0; channel < channels; ++channel) {
-        for (std::size_t frame = 0; frame < destinationFrames; ++frame)
-            destination.data[frame * channels + channel] = resampler->destination[channel * destinationFrames + frame];
+        ResampleInt16(resampler->resamplersBegin[channel], scratchSrc + channel * sourceFrames, sourceFrames, resampler->destination + channel * destinationFrames);
+    std::int16_t* const dstData = destination.data;
+    const std::int16_t* const scratchDst = resampler->destination;
+    for (std::size_t frame = 0; frame < destinationFrames; ++frame) {
+        std::int16_t* const row = dstData + frame * channels;
+        for (std::size_t channel = 0; channel < channels; ++channel)
+            row[channel] = scratchDst[channel * destinationFrames + frame];
     }
     return static_cast<int>(destination.size);
 }
