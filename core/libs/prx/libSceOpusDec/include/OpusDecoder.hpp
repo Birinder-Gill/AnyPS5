@@ -62,7 +62,7 @@ public:
         std::lock_guard lock(mutex);
         if (!contexts.contains(*context)) fail("unknown context");
         if (decoders.contains(state)) fail("state already owns a decoder");
-        auto decoder = std::make_unique<Decoder>();
+        auto decoder = std::make_shared<Decoder>();
         decoder->context = *context;
         decoder->channels = channels;
         decoder->sampleRate = sampleRate;
@@ -80,44 +80,37 @@ public:
         if (bytes < 0) return error(7);
         if (!pcm) return error(8);
         if (capacity < 0) return error(9);
-        std::lock_guard lock(mutex);
-        const auto found = decoders.find(state);
-        if (found == decoders.end()) return error(1);
-        auto& decoder = *found->second;
-        if (decoder.unknownFlag != 0) fail("decoding with request 4050 set is not implemented");
-        int samples;
-        std::vector<std::int16_t> decoded;
-        if (bytes == 0) {
-            const int plcFrameSamples = decoder.sampleRate / 400;
-            opus_int32 lastDuration = 0;
-            if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_LAST_PACKET_DURATION(&lastDuration)) != OPUS_OK) fail("libopus did not report the last packet duration");
-            if (lastDuration == 0) lastDuration = decoder.sampleRate / 50;
-            const int fittingSamples = capacity / (decoder.channels * static_cast<int>(sizeof(std::int16_t)));
-            samples = std::min(static_cast<int>(lastDuration), fittingSamples);
-            samples -= samples % plcFrameSamples;
-            if (samples == 0) fail("PCM buffer is too small");
-            decoded.resize(static_cast<std::size_t>(samples) * decoder.channels);
-            samples = opus_decode(decoder.codec.get(), nullptr, 0, decoded.data(), samples, 0);
-            if (samples < 0) fail("libopus rejected the packet loss concealment duration");
-        } else {
-            if (celtOnly && (data[0] >> 3) < 16) fail("SILK and hybrid packets are not implemented");
-            samples = opus_packet_get_nb_samples(data, bytes, decoder.sampleRate);
-            if (samples <= 0) fail("invalid packet duration");
-            const int outputBytes = samples * decoder.channels * static_cast<int>(sizeof(std::int16_t));
-            if (capacity < outputBytes) fail("PCM buffer is too small");
-            decoded.resize(static_cast<std::size_t>(samples) * decoder.channels);
-            const int result = opus_decode(decoder.codec.get(), data, bytes, decoded.data(), samples, 0);
-            if (result < 0) fail("libopus rejected the packet");
-            if (result != samples) fail("unexpected libopus PCM duration");
-        }
-        const int outputBytes = samples * decoder.channels * static_cast<int>(sizeof(std::int16_t));
-        if (capacity < outputBytes) fail("PCM buffer is too small");
-        opus_uint32 range = 0;
-        if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_FINAL_RANGE(&range)) != OPUS_OK) fail("libopus did not report the final range");
-        decoder.finalRange = range;
-        decoder.decoded = true;
-        std::memcpy(pcm, decoded.data(), static_cast<std::size_t>(outputBytes));
+        const std::shared_ptr<Decoder> decoder = AcquireDecoder(state);
+        if (!decoder) return error(1);
+        std::lock_guard decoderLock(decoder->decoderMutex);
+        const int outputBytes = DecodeToScratch(*decoder, data, bytes, capacity);
+        std::memcpy(pcm, decoder->pcmScratch.data(), static_cast<std::size_t>(outputBytes));
         return outputBytes;
+    }
+
+    int DecodeFloat(void* state, const std::uint8_t* data, int bytes, void* pcm, int capacity) {
+        if (!state) return error(0);
+        if (bytes != 0 && !data) return error(6);
+        if (bytes < 0) return error(7);
+        if (!pcm) return error(8);
+        if (capacity < 0) return error(9);
+        const std::shared_ptr<Decoder> decoder = AcquireDecoder(state);
+        if (!decoder) return error(1);
+        std::lock_guard decoderLock(decoder->decoderMutex);
+        const int maxPcm16Bytes = (capacity / 4) * 2;
+        const int outputBytes = DecodeToScratch(*decoder, data, bytes, maxPcm16Bytes);
+        const auto count = static_cast<std::size_t>(outputBytes / 2);
+        const std::int16_t* source = decoder->pcmScratch.data();
+        auto* output = static_cast<std::uint8_t*>(pcm);
+        constexpr double positiveScale = 1.0 / 32767.0;
+        constexpr double negativeScale = 1.0 / 32768.0;
+        for (std::size_t index = 0; index < count; ++index) {
+            const std::int16_t sample = source[index];
+            const double scale = sample > 0 ? positiveScale : negativeScale;
+            const float value = static_cast<float>(static_cast<double>(sample) * scale);
+            std::memcpy(output + index * 4, &value, 4);
+        }
+        return outputBytes * 2;
     }
 
     struct CtlArguments {
@@ -150,10 +143,10 @@ public:
 
     int Ctl(void* state, int request, const CtlArguments& arguments) {
         if (!state) return error(0);
-        std::lock_guard lock(mutex);
-        const auto found = decoders.find(state);
-        if (found == decoders.end()) return error(1);
-        auto& decoder = *found->second;
+        const std::shared_ptr<Decoder> decoderPtr = AcquireDecoder(state);
+        if (!decoderPtr) return error(1);
+        std::lock_guard decoderLock(decoderPtr->decoderMutex);
+        auto& decoder = *decoderPtr;
         const auto value = arguments.value;
         auto* output = arguments.output;
         const auto get = [&](std::int32_t current) {
@@ -212,8 +205,14 @@ public:
 
     int Destroy(void* state) {
         if (!state) return error(0);
-        std::lock_guard lock(mutex);
-        if (decoders.erase(state) == 0) return error(1);
+        std::shared_ptr<Decoder> retired;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = decoders.find(state);
+            if (found == decoders.end()) return error(1);
+            retired = std::move(found->second);
+            decoders.erase(found);
+        }
         return 0;
     }
 
@@ -223,6 +222,8 @@ private:
         int channels;
         int sampleRate;
         std::unique_ptr<OpusDecoder, void (*)(OpusDecoder*)> codec{nullptr, opus_decoder_destroy};
+        std::mutex decoderMutex;
+        std::vector<std::int16_t> pcmScratch;
         std::uint32_t finalRange = 0;
         bool decoded = false;
         std::int32_t inbandFec = 0;
@@ -231,6 +232,49 @@ private:
         std::int32_t phaseInversionDisabled = 0;
     };
 
+    std::shared_ptr<Decoder> AcquireDecoder(void* state) {
+        std::lock_guard lock(mutex);
+        const auto found = decoders.find(state);
+        return found == decoders.end() ? nullptr : found->second;
+    }
+
+    int DecodeToScratch(Decoder& decoder, const std::uint8_t* data, int bytes, int maxPcm16Bytes) {
+        if (decoder.unknownFlag != 0) fail("decoding with request 4050 set is not implemented");
+        int samples;
+        if (bytes == 0) {
+            const int plcFrameSamples = decoder.sampleRate / 400;
+            opus_int32 lastDuration = 0;
+            if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_LAST_PACKET_DURATION(&lastDuration)) != OPUS_OK) fail("libopus did not report the last packet duration");
+            if (lastDuration == 0) lastDuration = decoder.sampleRate / 50;
+            const int fittingSamples = maxPcm16Bytes / (decoder.channels * static_cast<int>(sizeof(std::int16_t)));
+            samples = std::min(static_cast<int>(lastDuration), fittingSamples);
+            samples -= samples % plcFrameSamples;
+            if (samples == 0) fail("PCM buffer is too small");
+            const auto requiredSamples = static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels);
+            if (decoder.pcmScratch.size() < requiredSamples) decoder.pcmScratch.resize(requiredSamples);
+            samples = opus_decode(decoder.codec.get(), nullptr, 0, decoder.pcmScratch.data(), samples, 0);
+            if (samples < 0) fail("libopus rejected the packet loss concealment duration");
+        } else {
+            if (celtOnly && (data[0] >> 3) < 16) fail("SILK and hybrid packets are not implemented");
+            samples = opus_packet_get_nb_samples(data, bytes, decoder.sampleRate);
+            if (samples <= 0) fail("invalid packet duration");
+            const int outputBytes = samples * decoder.channels * static_cast<int>(sizeof(std::int16_t));
+            if (maxPcm16Bytes < outputBytes) fail("PCM buffer is too small");
+            const auto requiredSamples = static_cast<std::size_t>(samples) * static_cast<std::size_t>(decoder.channels);
+            if (decoder.pcmScratch.size() < requiredSamples) decoder.pcmScratch.resize(requiredSamples);
+            const int result = opus_decode(decoder.codec.get(), data, bytes, decoder.pcmScratch.data(), samples, 0);
+            if (result < 0) fail("libopus rejected the packet");
+            if (result != samples) fail("unexpected libopus PCM duration");
+        }
+        const int outputBytes = samples * decoder.channels * static_cast<int>(sizeof(std::int16_t));
+        if (maxPcm16Bytes < outputBytes) fail("PCM buffer is too small");
+        opus_uint32 range = 0;
+        if (opus_decoder_ctl(decoder.codec.get(), OPUS_GET_FINAL_RANGE(&range)) != OPUS_OK) fail("libopus did not report the final range");
+        decoder.finalRange = range;
+        decoder.decoded = true;
+        return outputBytes;
+    }
+
     static constexpr int unknownFlagSet = 4050;
     static constexpr int unknownFlagGet = 4051;
 
@@ -238,7 +282,7 @@ private:
     bool celtOnly;
     std::mutex mutex;
     std::unordered_map<std::uint32_t, std::uint32_t*> contexts;
-    std::unordered_map<void*, std::unique_ptr<Decoder>> decoders;
+    std::unordered_map<void*, std::shared_ptr<Decoder>> decoders;
     std::uint32_t nextContext = 1;
 
     int error(std::uint32_t offset) const {
