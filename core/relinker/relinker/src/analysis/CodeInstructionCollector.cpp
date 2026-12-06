@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -166,15 +167,15 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
     return false;
 }
 
-class InstructionStarts {
+class SegmentAddressSet {
 public:
-    explicit InstructionStarts(const std::vector<Domain::ProgramHeader>& headers) {
+    explicit SegmentAddressSet(const std::vector<Domain::ProgramHeader>& headers) {
         for (const auto& header : headers)
             if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0)
                 segments.push_back({header.MappedAddress, header.FileSize, std::vector<std::uint64_t>(static_cast<std::size_t>((header.FileSize + 63) / 64))});
     }
 
-    void Add(const std::uint64_t address) {
+    bool Add(const std::uint64_t address) {
         for (auto& segment : segments) {
             if (address < segment.Begin || address - segment.Begin >= segment.Size) continue;
             const auto offset = address - segment.Begin;
@@ -183,10 +184,112 @@ public:
             if ((word & bit) == 0) {
                 word |= bit;
                 ++count;
+                return true;
             }
-            return;
+            return false;
         }
         throw Domain::RelinkerException("Code analysis: instruction outside the executable segments", address);
+    }
+
+    bool AddIfInSegment(const std::uint64_t address) {
+        for (auto& segment : segments) {
+            if (address < segment.Begin || address - segment.Begin >= segment.Size) continue;
+            const auto offset = address - segment.Begin;
+            auto& word = segment.Bits[static_cast<std::size_t>(offset / 64)];
+            const auto bit = std::uint64_t{1} << (offset % 64);
+            if ((word & bit) == 0) {
+                word |= bit;
+                ++count;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    bool Contains(const std::uint64_t address) const {
+        for (const auto& segment : segments) {
+            if (address < segment.Begin || address - segment.Begin >= segment.Size) continue;
+            const auto offset = address - segment.Begin;
+            const auto word = segment.Bits[static_cast<std::size_t>(offset / 64)];
+            return (word & (std::uint64_t{1} << (offset % 64))) != 0;
+        }
+        return false;
+    }
+
+    void ClearRange(const std::uint64_t begin, const std::uint64_t end) {
+        if (end <= begin || count == 0) return;
+        for (auto& segment : segments) {
+            const auto segEnd = segment.Begin + segment.Size;
+            const auto lo = std::max(begin, segment.Begin);
+            const auto hi = std::min(end, segEnd);
+            if (hi <= lo) continue;
+            const auto startBit = static_cast<std::size_t>(lo - segment.Begin);
+            const auto endBit = static_cast<std::size_t>(hi - segment.Begin);
+            auto wordIdx = startBit >> 6;
+            const auto lastWordIdx = (endBit - 1) >> 6;
+            if (wordIdx == lastWordIdx) {
+                const auto mask = (~std::uint64_t{0} << (startBit & 63)) & (~std::uint64_t{0} >> ((64 - (endBit & 63)) & 63));
+                const auto cleared = segment.Bits[wordIdx] & mask;
+                if (cleared != 0) {
+                    count -= static_cast<std::size_t>(std::popcount(cleared));
+                    segment.Bits[wordIdx] &= ~mask;
+                }
+                continue;
+            }
+            const auto firstMask = ~std::uint64_t{0} << (startBit & 63);
+            if (const auto c = segment.Bits[wordIdx] & firstMask) {
+                count -= static_cast<std::size_t>(std::popcount(c));
+                segment.Bits[wordIdx] &= ~firstMask;
+            }
+            for (std::size_t w = wordIdx + 1; w < lastWordIdx; ++w) {
+                if (segment.Bits[w] != 0) {
+                    count -= static_cast<std::size_t>(std::popcount(segment.Bits[w]));
+                    segment.Bits[w] = 0;
+                }
+            }
+            const auto lastMask = ~std::uint64_t{0} >> ((64 - (endBit & 63)) & 63);
+            if (const auto c = segment.Bits[lastWordIdx] & lastMask) {
+                count -= static_cast<std::size_t>(std::popcount(c));
+                segment.Bits[lastWordIdx] &= ~lastMask;
+            }
+        }
+    }
+
+    std::size_t Size() const { return count; }
+    bool Empty() const { return count == 0; }
+
+    void AppendRange(const std::uint64_t begin, const std::uint64_t end, std::vector<std::uint64_t>& out) const {
+        if (end <= begin || count == 0) return;
+        for (const auto& segment : segments) {
+            const auto segEnd = segment.Begin + segment.Size;
+            const auto lo = std::max(begin, segment.Begin);
+            const auto hi = std::min(end, segEnd);
+            if (hi <= lo) continue;
+            const auto startBit = static_cast<std::size_t>(lo - segment.Begin);
+            const auto endBit = static_cast<std::size_t>(hi - segment.Begin);
+            const auto firstWord = startBit >> 6;
+            const auto lastWord = (endBit - 1) >> 6;
+            for (std::size_t w = firstWord; w <= lastWord; ++w) {
+                auto word = segment.Bits[w];
+                if (w == firstWord) word &= (~std::uint64_t{0} << (startBit & 63));
+                if (w == lastWord) word &= (~std::uint64_t{0} >> ((64 - (endBit & 63)) & 63));
+                while (word != 0) {
+                    out.push_back(segment.Begin + w * 64 + static_cast<std::uint64_t>(std::countr_zero(word)));
+                    word &= word - 1;
+                }
+            }
+        }
+        if (!std::is_sorted(out.begin(), out.end())) std::sort(out.begin(), out.end());
+    }
+
+    void AppendAllToSet(std::set<std::uint64_t>& out) const {
+        for (const auto& segment : segments) {
+            for (std::size_t index = 0; index < segment.Bits.size(); ++index) {
+                for (auto word = segment.Bits[index]; word != 0; word &= word - 1)
+                    out.insert(segment.Begin + index * 64 + static_cast<std::uint64_t>(std::countr_zero(word)));
+            }
+        }
     }
 
     std::vector<std::uint64_t> Sorted() const {
@@ -307,13 +410,23 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             trimToCode(header, header.MappedAddress + header.FileSize, false);
         }
     }
-    std::set<std::uint64_t> roots;
+    std::vector<Domain::ProgramHeader> executableHeaders;
+    for (const auto& header : codeHeaders)
+        if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0)
+            executableHeaders.push_back(header);
+    SegmentAddressSet rootBits(executableHeaders);
     std::set<std::uint64_t> functionEntries;
     std::map<std::uint64_t, std::uint64_t> functions;
     std::map<std::uint64_t, std::uint64_t> unwindRanges;
     std::map<std::uint64_t, std::uint64_t> tables;
-    const auto inTable = [&](std::uint64_t address) { const auto after = tables.upper_bound(address); return after != tables.begin() && address < std::prev(after)->second; };
-    const auto addRoot = [&](std::uint64_t address) { if (isCode(address) && !inTable(address)) roots.insert(address); };
+    const auto inTable = [&](std::uint64_t address) {
+        if (tables.empty()) return false;
+        const auto after = tables.upper_bound(address);
+        return after != tables.begin() && address < std::prev(after)->second;
+    };
+    const auto addRoot = [&](std::uint64_t address) {
+        if (!inTable(address)) rootBits.AddIfInSegment(address);
+    };
     const auto sceFunctionAfter = [&](std::uint64_t address) {
         return std::upper_bound(sceFunctions.begin(), sceFunctions.end(), address, [](std::uint64_t value, const Domain::CodeRange& function) { return value < function.Begin; });
     };
@@ -381,7 +494,11 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         if (run.AbsoluteFsAccess || (address % 16 == 0 && nearSceFunctionEnd(address) && run.Transfer)) addRoot(address);
         else dataTargets.insert(address);
     };
-    const auto inFunction = [&](std::uint64_t address) { const auto after = functions.upper_bound(address); return after != functions.begin() && address < std::prev(after)->second; };
+    const auto inFunction = [&](std::uint64_t address) {
+        if (functions.empty()) return false;
+        const auto after = functions.upper_bound(address);
+        return after != functions.begin() && address < std::prev(after)->second;
+    };
     const auto reachesPortIo = [&](std::uint64_t address) {
         const Codegen::X64InstructionDecoder probe;
         const auto code = codeAt(address);
@@ -404,7 +521,8 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     };
     const auto addAddressTakenRoot = [&](std::uint64_t address, const std::uint8_t* code, const Codegen::DecodedInstructionInfo& info) {
         if (!info.HasRipRelativeDisp || code[info.OpcodeOffset] != 0x8d || !(info.RexPrefix & 8)) return;
-        const auto displacement = std::bit_cast<std::int32_t>(Io::ReadU32(bytes, fileOffset(address, info.Length) + info.RipRelativeDispOffset));
+        std::int32_t displacement = 0;
+        std::memcpy(&displacement, code + info.RipRelativeDispOffset, sizeof(displacement));
         auto target = address + info.Length + static_cast<std::int64_t>(displacement);
         if (info.AddressSize32) target = static_cast<std::uint32_t>(target);
         if (!sceFunctions.empty() || functions.empty() || !isCode(target) || inTable(target) || inFunction(target)) {
@@ -434,7 +552,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         if (!inserted && !symbolAlias && position->second != begin + size)
             throw Domain::RelinkerException("Code analysis: conflicting function ranges", begin);
         position->second = std::max(position->second, begin + size);
-        roots.insert(begin);
+        rootBits.AddIfInSegment(begin);
     };
     range(0, 64);
     if (const auto entry = Io::ReadU64(bytes, 24); entry != 0) addRoot(entry);
@@ -592,7 +710,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             const auto target = relocated ? *relocated : Io::ReadU64(bytes, offset + index);
             if (target == 0 || target == std::numeric_limits<std::uint64_t>::max()) continue;
             if (!isCode(target)) throw Domain::RelinkerException("Code analysis: initializer lies outside code", target);
-            roots.insert(target);
+            rootBits.AddIfInSegment(target);
         }
     }
     for (const auto& function : UnusedNidFilter::ReadExceptionFunctions(bytes, headers, pointers.Values, importSlots)) {
@@ -603,8 +721,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     }
     if (sceBase || !functions.empty()) {
         const std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(functions.begin(), functions.end());
-        for (const auto& header : codeHeaders) {
-            if (header.Type != 1 || (header.Flags & 1) == 0) continue;
+        for (const auto& header : executableHeaders) {
             const std::span<const std::uint8_t> segment(bytes.data() + header.Offset, header.FileSize);
             for (const auto& table : FindRelativeJumpTables(segment, header.MappedAddress, ranges)) {
                 tables.emplace(table.Begin, table.End);
@@ -614,10 +731,11 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
         for (const auto address : functionEntries)
             if (inTable(address)) throw Domain::RelinkerException("Code analysis: function entry lies in a jump table", address);
-        std::erase_if(roots, inTable);
+        for (const auto& [tableBegin, tableEnd] : tables)
+            rootBits.ClearRange(tableBegin, tableEnd);
     }
-    if (roots.empty()) throw Domain::RelinkerException("Code analysis: no code entry points");
-    InstructionStarts instructionStarts(headers);
+    if (rootBits.Empty()) throw Domain::RelinkerException("Code analysis: no code entry points");
+    SegmentAddressSet instructionStarts(headers);
     const Codegen::X64InstructionDecoder decoder;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> skipped;
     std::vector<std::uint64_t> staticTargets;
@@ -625,20 +743,35 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     for (const auto& [begin, end] : functions) functionBytes += end - begin;
     std::uint64_t decodedBytes = 0;
     report(1000);
-    const auto codeEnd = [&](std::uint64_t address) {
-        for (const auto& header : headers) {
-            if (header.Type != 1 || (header.Flags & 1) == 0) continue;
-            if (address < header.MappedAddress || address - header.MappedAddress >= header.FileSize) continue;
+    std::vector<Domain::ProgramHeader> executableOrigHeaders;
+    for (const auto& header : headers) {
+        if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0) {
             range(header.Offset, header.FileSize);
-            return header.MappedAddress + header.FileSize;
+            executableOrigHeaders.push_back(header);
         }
-        return address;
+    }
+    const Domain::ProgramHeader* cachedHeader = nullptr;
+    const auto findCodeHeader = [&](std::uint64_t addr) -> const Domain::ProgramHeader* {
+        if (cachedHeader != nullptr && addr >= cachedHeader->MappedAddress && addr - cachedHeader->MappedAddress < cachedHeader->FileSize)
+            return cachedHeader;
+        for (const auto& header : executableOrigHeaders) {
+            if (addr >= header.MappedAddress && addr - header.MappedAddress < header.FileSize) {
+                cachedHeader = &header;
+                return cachedHeader;
+            }
+        }
+        return nullptr;
     };
     for (const auto& [begin, end] : functions) {
         const auto offset = fileOffset(begin, end - begin);
         const auto nextUnwind = unwindRanges.upper_bound(begin);
+        const auto* funcHeader = findCodeHeader(begin);
+        const auto funcAvailableEnd = funcHeader ? funcHeader->MappedAddress + funcHeader->FileSize : begin;
         for (auto address = begin; address < end;) {
-            const auto availableEnd = codeEnd(address);
+            const auto availableEnd = address < funcAvailableEnd ? funcAvailableEnd : [&](std::uint64_t addr) {
+                const auto* h = findCodeHeader(addr);
+                return h ? h->MappedAddress + h->FileSize : addr;
+            }(address);
             if (availableEnd <= address)
                 throw Domain::RelinkerException("Code analysis: function is not file-backed", address);
             Codegen::DecodedInstructionInfo info;
@@ -766,11 +899,10 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     }
     report(6000);
     const auto decodesInSegment = [&](std::uint64_t address) {
-        for (const auto& header : headers) {
-            if (header.Type != 1 || (header.Flags & 1) == 0 || address < header.MappedAddress || address - header.MappedAddress >= header.FileSize) continue;
-            const auto offset = address - header.MappedAddress;
+        if (const auto* header = findCodeHeader(address)) {
+            const auto offset = address - header->MappedAddress;
             try {
-                return decoder.DecodeInstruction(bytes.data() + header.Offset + offset, header.FileSize - offset).Length != 0;
+                return decoder.Decode(bytes.data() + header->Offset + offset, header->FileSize - offset) != 0;
             } catch (const Codegen::CodegenException&) {
                 return false;
             }
@@ -786,16 +918,16 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
     }
     std::size_t previousRoots = 0;
-    std::vector<std::vector<bool>> decodedInstructions(codeHeaders.size());
-    std::vector<std::vector<std::uint8_t>> sectionReachable(codeHeaders.size());
+    std::vector<std::vector<bool>> decodedInstructions(executableHeaders.size());
+    std::vector<std::vector<std::uint8_t>> sectionReachable(executableHeaders.size());
+    std::vector<std::uint64_t> entries;
     do {
-        previousRoots = roots.size();
-        for (std::size_t i = 0; i < codeHeaders.size(); ++i) {
-            const auto& header = codeHeaders[i];
-            if (header.Type != 1 || (header.Flags & 1) == 0 || header.FileSize == 0) continue;
+        previousRoots = rootBits.Size();
+        for (std::size_t i = 0; i < executableHeaders.size(); ++i) {
+            const auto& header = executableHeaders[i];
             range(header.Offset, header.FileSize);
-            std::vector<std::uint64_t> entries;
-            for (const auto root : roots) if (root >= header.MappedAddress && root - header.MappedAddress < header.FileSize) entries.push_back(root);
+            entries.clear();
+            rootBits.AppendRange(header.MappedAddress, header.MappedAddress + header.FileSize, entries);
             if (entries.empty()) continue;
             const std::span<const std::uint8_t> text(bytes.data() + header.Offset, header.FileSize);
             auto& decoded = decodedInstructions[i];
@@ -834,24 +966,12 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 }
             }
         }
-    } while (roots.size() != previousRoots);
+    } while (rootBits.Size() != previousRoots);
     report(8500);
     auto instructionList = instructionStarts.Sorted();
     const auto& instructions = instructionList;
     std::uint64_t checked = 0;
     std::uint64_t previousEnd = 0;
-    const Domain::ProgramHeader* cachedHeader = nullptr;
-    const auto findCodeHeader = [&](std::uint64_t addr) -> const Domain::ProgramHeader* {
-        if (cachedHeader != nullptr && cachedHeader->Type == 1 && (cachedHeader->Flags & 1) != 0 && addr >= cachedHeader->MappedAddress && addr - cachedHeader->MappedAddress < cachedHeader->FileSize)
-            return cachedHeader;
-        for (const auto& header : headers) {
-            if (header.Type == 1 && (header.Flags & 1) != 0 && addr >= header.MappedAddress && addr - header.MappedAddress < header.FileSize) {
-                cachedHeader = &header;
-                return cachedHeader;
-            }
-        }
-        return nullptr;
-    };
     for (const auto address : instructions) {
         if (progress && checked % 4096 == 0) report(8500 + 1499 * checked / instructions.size());
         ++checked;
@@ -860,7 +980,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             try {
                 if (const auto* header = findCodeHeader(address)) {
                     const auto offset = address - header->MappedAddress;
-                    const auto length = decoder.DecodeInstruction(bytes.data() + header->Offset + offset, header->FileSize - offset).Length;
+                    const auto length = decoder.Decode(bytes.data() + header->Offset + offset, header->FileSize - offset);
                     if (length != 0 && length <= header->FileSize - offset)
                         spanEnd = std::max(spanEnd, address + length);
                 }
@@ -893,18 +1013,19 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
         if (const auto* header = findCodeHeader(address)) {
             const auto offset = address - header->MappedAddress;
-            previousEnd = address + decoder.DecodeInstruction(bytes.data() + header->Offset + offset, header->FileSize - offset).Length;
+            previousEnd = address + decoder.Decode(bytes.data() + header->Offset + offset, header->FileSize - offset);
         }
     }
     report(10000);
-    std::erase_if(dataTargets, [&](std::uint64_t address) { return roots.contains(address) || inTable(address); });
+    std::erase_if(dataTargets, [&](std::uint64_t address) { return rootBits.Contains(address) || inTable(address); });
     if (!dataTargets.empty() && message) {
         std::ostringstream text;
         text << "Took " << std::dec << dataTargets.size() << " pointer target(s) outside the unwind functions as data, the first at 0x" << std::hex << *dataTargets.begin() << '\n';
         message(text.str());
     }
     if (entryRoots) {
-        *entryRoots = std::move(roots);
+        entryRoots->clear();
+        rootBits.AppendAllToSet(*entryRoots);
         entryRoots->insert(dataTargets.begin(), dataTargets.end());
     }
     return instructionList;
