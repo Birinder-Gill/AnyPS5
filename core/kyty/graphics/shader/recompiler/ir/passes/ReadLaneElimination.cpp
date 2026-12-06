@@ -224,8 +224,8 @@ void MarkUndefinedLaneSpills(Program& program) {
 	if (program.blocks.empty() || !program.blocks.front()->ImmPredecessors().empty()) {
 		return;
 	}
-	std::array<uint8_t, NumVectorRegs> lane_only {};
-	std::map<uint32_t, bool>           extra;
+	std::array<uint8_t, NumVectorRegs>     lane_only {};
+	std::vector<std::pair<uint32_t, bool>> extra;
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::SetVectorRegister) {
@@ -244,8 +244,12 @@ void MarkUndefinedLaneSpills(Program& program) {
 				auto& state = lane_only[idx];
 				state       = state == 0 ? (lane_write ? 1 : 2) : (state == 1 && lane_write ? 1 : 2);
 			} else {
-				const auto [entry, inserted] = extra.try_emplace(idx, lane_write);
-				entry->second                = entry->second && lane_write;
+				auto found = std::ranges::find_if(extra, [idx](const auto& entry) { return entry.first == idx; });
+				if (found == extra.end()) {
+					extra.emplace_back(idx, lane_write);
+				} else {
+					found->second = found->second && lane_write;
+				}
 			}
 		}
 	}
@@ -260,8 +264,11 @@ void MarkUndefinedLaneSpills(Program& program) {
 	for (uint32_t idx = 0; idx < NumVectorRegs; idx++) {
 		if (lane_only[idx] == 1) emit_spill(idx);
 	}
-	for (const auto& [reg, only_lanes]: extra) {
-		if (only_lanes) emit_spill(reg);
+	if (!extra.empty()) {
+		std::ranges::sort(extra, [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+		for (const auto& [reg, only_lanes]: extra) {
+			if (only_lanes) emit_spill(reg);
+		}
 	}
 }
 
