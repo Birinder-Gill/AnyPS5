@@ -265,23 +265,24 @@ struct AheadGuestWrites {
 	static constexpr size_t   FilterBits = 12;
 	static constexpr uint64_t PageShift  = 12;
 	static constexpr size_t   SweepSize  = 256;
-	std::deque<Write>                              writes;
-	std::array<uint32_t, size_t {1} << FilterBits> filter {};
-	size_t                                         sequenced = 0;
+	std::deque<Write>                                           writes;
+	std::unique_ptr<std::array<uint32_t, size_t {1} << FilterBits>> filter;
+	size_t                                                      sequenced = 0;
 
 	static size_t Slot(uint64_t page) {
 		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> (64u - FilterBits));
 	}
 	void Count(const Write& write, int delta) {
+		if (!filter) filter = std::make_unique<std::array<uint32_t, size_t {1} << FilterBits>>();
 		for (auto page = write.address >> PageShift; page <= (write.End() - 1) >> PageShift; page++) {
-			auto& count = filter[Slot(page)];
+			auto& count = (*filter)[Slot(page)];
 			count += delta;
 		}
 	}
 	[[nodiscard]] bool MayTouch(uint64_t address, uint64_t size) const {
-		if (writes.empty() || size == 0) return false;
+		if (writes.empty() || size == 0 || !filter) return false;
 		for (auto page = address >> PageShift; page <= (address + size - 1) >> PageShift; page++) {
-			if (filter[Slot(page)] != 0) return true;
+			if ((*filter)[Slot(page)] != 0) return true;
 		}
 		return false;
 	}
@@ -4270,8 +4271,8 @@ void PipelineCache::StopWorkers() {
 
 #if defined(ANYPS5_KYTY)
 void PipelineCache::QueueChain(std::unique_ptr<ChainJob>&& job) {
-	thread_local std::vector<uint32_t>       words;
-	thread_local std::array<uint64_t, 4096> seen {};
+	thread_local std::vector<uint32_t>                  words;
+	thread_local std::unique_ptr<std::array<uint64_t, 4096>> seen;
 	uint64_t hash = XXH3_64bits(&job->params, sizeof(job->params));
 	BuildStageStaticKey(job->pixel_info, words);
 	hash = XXH3_64bits_withSeed(words.data(), words.size() * sizeof(uint32_t), hash ^ job->pixel_params.hash);
@@ -4280,7 +4281,8 @@ void PipelineCache::QueueChain(std::unique_ptr<ChainJob>&& job) {
 		hash = XXH3_64bits_withSeed(words.data(), words.size() * sizeof(uint32_t), hash ^ job->vertex_params[i].hash);
 	}
 	hash |= 1u;
-	auto& entry = seen[hash & (seen.size() - 1u)];
+	if (!seen) seen = std::make_unique<std::array<uint64_t, 4096>>();
+	auto& entry = (*seen)[hash & (seen->size() - 1u)];
 	if (entry == hash) {
 		return;
 	}
@@ -6355,9 +6357,10 @@ void PipelineCache::PrepareGraphicsLibraries(const HW::Context& context, const H
 	Seen seen {};
 	seen.stage_ids = key.stage_ids;
 	seen.params    = params;
-	thread_local std::array<uint64_t, 4096> prepared {};
+	thread_local std::unique_ptr<std::array<uint64_t, 4096>> prepared;
+	if (!prepared) prepared = std::make_unique<std::array<uint64_t, 4096>>();
 	const auto hash  = XXH3_64bits(&seen, sizeof(seen)) | 1u;
-	auto&      entry = prepared[hash & (prepared.size() - 1u)];
+	auto&      entry = (*prepared)[hash & (prepared->size() - 1u)];
 	if (entry == hash) {
 		return;
 	}

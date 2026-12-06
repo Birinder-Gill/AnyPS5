@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1524,10 +1525,11 @@ uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size) {
 		Shim::Fail("KytyShim memory: attempted to access invalid address 0x%016" PRIx64 " with size 0x%016" PRIx64 "\n", vaddr, size);
 	}
 #ifndef _WIN32
-	thread_local std::array<RememberedPrefix, 256> remembered {};
+	thread_local std::unique_ptr<std::array<RememberedPrefix, 256>> remembered;
 	const auto probe_epoch = g_probe_epoch.load(std::memory_order_seq_cst);
 	const auto backing_epoch = g_backing_epoch.load(std::memory_order_acquire);
-	auto& slot = remembered[((vaddr >> PageBits) ^ (size * 0x9e3779b97f4a7c15ull >> 56u)) & 255u];
+	if (!remembered) remembered = std::make_unique<std::array<RememberedPrefix, 256>>();
+	auto& slot = (*remembered)[((vaddr >> PageBits) ^ (size * 0x9e3779b97f4a7c15ull >> 56u)) & 255u];
 	const bool stable = (probe_epoch & 1u) == 0u;
 	if (stable && slot.vaddr == vaddr && slot.size == size && slot.probe_epoch == probe_epoch &&
 	    slot.backing_epoch == backing_epoch) return slot.prefix;
