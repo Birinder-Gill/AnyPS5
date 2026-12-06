@@ -821,6 +821,69 @@ void TestConcurrentOffThreadReadbackQueue(RenderContext& renderer, GraphicContex
 		Require(last_read == 0x20000000u + (round << 8u) + static_cast<uint32_t>(ReaderThreads + 1),
 		        "concurrent readback queue: trailing page read exact value after WaitReadbackQueueCopies");
 	}
+
+	const uint64_t join_pair   = base_addr + 0x20000u;
+	const uint64_t join_single = base_addr + 0x28000u;
+	const uint64_t gpu_direct  = base_addr + 0x30000u;
+	auto&          scheduler   = renderer.GetCommandScheduler();
+	for (uint32_t round = 0; round < 8u; ++round) {
+		const uint32_t pair_lo    = 0x30000000u + (round << 8u) + 1u;
+		const uint32_t pair_hi    = 0x30000000u + (round << 8u) + 2u;
+		const uint32_t single     = 0x30000000u + (round << 8u) + 3u;
+		const uint32_t direct_val = 0x30000000u + (round << 8u) + 4u;
+		std::memset(reinterpret_cast<void*>(join_pair), 0, 0x2000u);
+		std::memset(reinterpret_cast<void*>(join_single), 0, 0x1000u);
+		std::memset(reinterpret_cast<void*>(gpu_direct), 0, 0x1000u);
+		gpu.SendCommandSync([&] {
+			auto [buf0, off0] = buffers.ObtainRange(join_pair, 64u, true);
+			buf0->Fill(off0, 64u, pair_lo);
+			auto [buf1, off1] = buffers.ObtainRange(join_pair + 0x1000u, 64u, true);
+			buf1->Fill(off1, 64u, pair_hi);
+			auto [buf2, off2] = buffers.ObtainRange(join_single, 64u, true);
+			buf2->Fill(off2, 64u, single);
+			auto [buf3, off3] = buffers.ObtainRange(gpu_direct, 64u, true);
+			buf3->Fill(off3, 64u, direct_val);
+			buffers.CommitWriteTicks();
+			const auto fill_tick = scheduler.CurrentTick();
+			scheduler.Flush();
+			while (scheduler.SubmittedTick() < fill_tick) {
+				std::this_thread::yield();
+			}
+		});
+
+		std::barrier             start_barrier(static_cast<std::ptrdiff_t>(ReaderThreads));
+		std::atomic<bool>        ok {true};
+		std::vector<std::thread> readers;
+		readers.reserve(ReaderThreads);
+		for (size_t tid = 0; tid < ReaderThreads; ++tid) {
+			readers.emplace_back([&] {
+				start_barrier.arrive_and_wait();
+				buffers.ReadMemory(join_pair, 0x2000u, false, true);
+				uint32_t v0 = 0;
+				uint32_t v1 = 0;
+				std::memcpy(&v0, reinterpret_cast<const void*>(join_pair), sizeof(v0));
+				std::memcpy(&v1, reinterpret_cast<const void*>(join_pair + 0x1000u), sizeof(v1));
+				buffers.ReadMemory(join_single, 1u, false, true);
+				uint32_t v2 = 0;
+				std::memcpy(&v2, reinterpret_cast<const void*>(join_single), sizeof(v2));
+				if (v0 != pair_lo || v1 != pair_hi || v2 != single) {
+					ok.store(false, std::memory_order_release);
+				}
+			});
+		}
+		for (auto& reader: readers) {
+			reader.join();
+		}
+		gpu.SendCommandSync([&] {
+			buffers.ReadMemory(gpu_direct, 64u, false, false);
+		});
+		uint32_t direct_read = 0;
+		std::memcpy(&direct_read, reinterpret_cast<const void*>(gpu_direct), sizeof(direct_read));
+		Require(ok.load(std::memory_order_acquire),
+		        "concurrent readback queue: shared guest-fault join readers observed exact GPU-written values");
+		Require(direct_read == direct_val,
+		        "concurrent readback queue: GPU-thread copy-queue readback observed exact GPU-written value");
+	}
 }
 
 void TestCoalescedIdleBufferFlush(RenderContext& renderer, uint64_t base_addr) {

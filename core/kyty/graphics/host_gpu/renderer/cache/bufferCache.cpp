@@ -1080,6 +1080,31 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		}
 		return;
 	}
+	if (guest_fault && !command_processor && size != 0) {
+		const auto fault_begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+		const auto fault_end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+		uint64_t   pre_tick    = 0;
+		{
+			std::lock_guard readback_lock(m_readback_state_mutex);
+			pre_tick = FindInFlightReadback(fault_begin, fault_end, joined_publications);
+			if (pre_tick != 0 || joined_publications.empty() ||
+			    m_gpu_modified_ranges.Intersects(fault_begin, fault_end - fault_begin)) {
+				joined_publications.clear();
+			}
+		}
+		if (!joined_publications.empty()) {
+			const auto join_start = trace ? SteadyNs() : 0;
+			for (const auto& publication: joined_publications) {
+				ReadbackPublication::Wait(publication);
+			}
+			if (trace) {
+				trace->path = "joined_inflight";
+				trace->join += SteadyNs() - join_start;
+				trace->total = SteadyNs() - request_start;
+			}
+			return;
+		}
+	}
 	bool capture_load = false;
 	auto&      split          = g_readback_stats;
 	const auto dispatch_start = SteadyNs();
@@ -1478,6 +1503,10 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	(void)command.begin(&begin_info);
 	const auto staging_handle = queue.staging->Handle();
+	vk::MemoryBarrier before {};
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eTransfer,
+	                        {}, 1, &before, 0, nullptr, 0, nullptr);
 	for (const auto& batch: read.storage_copies) {
 		command.copyBuffer(batch.source, staging_handle, static_cast<uint32_t>(batch.copies.size()),
 		                   batch.copies.data());
@@ -1493,16 +1522,20 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
 	                        {}, 0, nullptr, 1, &after, 0, nullptr);
 	(void)command.end();
-	const auto                      semaphore  = m_scheduler.GetMasterSemaphore().Handle();
-	const vk::PipelineStageFlags    wait_stage = vk::PipelineStageFlagBits::eTransfer;
-	vk::TimelineSemaphoreSubmitInfo timeline {};
-	timeline.waitSemaphoreValueCount = 1;
-	timeline.pWaitSemaphoreValues    = &read.needed;
+	int64_t start = 0;
+	if (trace) {
+		start            = SteadyNs();
+		trace->wait_tick = read.needed;
+	}
+	if (read.needed != 0) {
+		m_scheduler.GetMasterSemaphore().Wait(read.needed);
+	}
+	if (trace) {
+		const auto ready = SteadyNs();
+		trace->timeline  = ready - start;
+		start            = ready;
+	}
 	vk::SubmitInfo submit {};
-	submit.pNext              = &timeline;
-	submit.waitSemaphoreCount = 1;
-	submit.pWaitSemaphores    = &semaphore;
-	submit.pWaitDstStageMask  = &wait_stage;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers    = &command;
 	{
@@ -1512,15 +1545,6 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 			GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", read.needed);
 			EXIT("BufferCache: readback queue submission failed\n");
 		}
-	}
-	int64_t start = 0;
-	if (trace) {
-		start = SteadyNs();
-		trace->wait_tick = read.needed;
-		m_scheduler.GetMasterSemaphore().Wait(read.needed);
-		const auto ready = SteadyNs();
-		trace->timeline = ready - start;
-		start = ready;
 	}
 	if (const auto result = device.waitForFences(1, &queue.fence, VK_TRUE, UINT64_MAX); result != vk::Result::eSuccess) {
 		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkWaitForFences", "readback", read.needed);
@@ -3740,6 +3764,10 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	(void)command.begin(&begin_info);
+	vk::MemoryBarrier before {};
+	before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eTransfer,
+	                        {}, 1, &before, 0, nullptr, 0, nullptr);
 	CopyMirror(*m_guest_mirror, command, staging.Handle(), copies, MirrorCopy::Download);
 	vk::BufferMemoryBarrier after {};
 	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
@@ -3752,16 +3780,10 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
 	                        {}, 0, nullptr, 1, &after, 0, nullptr);
 	(void)command.end();
-	const auto                      semaphore = m_scheduler.GetMasterSemaphore().Handle();
-	const vk::PipelineStageFlags    wait_stage = vk::PipelineStageFlagBits::eTransfer;
-	vk::TimelineSemaphoreSubmitInfo timeline {};
-	timeline.waitSemaphoreValueCount = 1;
-	timeline.pWaitSemaphoreValues    = &needed;
+	if (needed != 0) {
+		m_scheduler.GetMasterSemaphore().Wait(needed);
+	}
 	vk::SubmitInfo submit {};
-	submit.pNext              = &timeline;
-	submit.waitSemaphoreCount = 1;
-	submit.pWaitSemaphores    = &semaphore;
-	submit.pWaitDstStageMask  = &wait_stage;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers    = &command;
 	{
