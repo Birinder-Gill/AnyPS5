@@ -1481,6 +1481,16 @@ void CommandProcessor::RunGarbageCollector() {
 
 #if defined(ANYPS5_KYTY)
 void CommandProcessor::WaitForRewind(bool valid, const uint32_t* control) {
+	if (!valid && control != nullptr && g_current_execution != nullptr && !g_current_execution->m_rewind_polled) {
+		g_current_execution->m_rewind_polled = true;
+		Common::SpinWait spin(std::chrono::microseconds(20));
+		do {
+			if ((std::atomic_ref<const uint32_t>(*control).load(std::memory_order_acquire) & 0x80000000u) != 0u) {
+				valid = true;
+				break;
+			}
+		} while (spin.Spin());
+	}
 	if (!valid) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->NoteBlockedRewind(reinterpret_cast<uint64_t>(control));
@@ -2784,6 +2794,7 @@ void CommandProcessor::SuspendPm4() {
 
 void CommandProcessor::ResumePm4(Pm4Execution& execution) {
 	execution.m_compare_counted = false;
+	execution.m_rewind_polled = false;
 	const auto started = std::exchange(execution.m_suspend_started, {});
 	if (started == std::chrono::steady_clock::time_point{}) return;
 	using Counter = Common::FrameProfile::Counter;
