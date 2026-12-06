@@ -1,7 +1,7 @@
 #include "prx/libSceXml/src/DomReader.hpp"
 
+#include <array>
 #include <cstring>
-#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -17,6 +17,48 @@ constexpr std::uint64_t ZeroedNameCapacity = 2024;
 std::uint64_t FieldLength(std::uint8_t lead) {
     constexpr std::uint8_t Lengths[] = {3, 4, 1, 1, 4};
     return lead >= 0xf0 && lead <= 0xf4 ? Lengths[lead - 0xf0] : 1;
+}
+
+class VisitedBits {
+public:
+    explicit VisitedBits(std::size_t bitCount) {
+        const std::size_t wordsNeeded = (bitCount + 63) / 64;
+        if (wordsNeeded > inlineWords.size()) {
+            heapWords.assign(wordsNeeded, 0);
+            wordData = heapWords.data();
+        } else {
+            wordData = inlineWords.data();
+        }
+        wordCount = wordsNeeded;
+    }
+
+    bool Insert(std::uint64_t pos) {
+        const std::size_t word = static_cast<std::size_t>(pos >> 6);
+        if (word >= wordCount) return false;
+        const std::uint64_t mask = 1ULL << (pos & 63);
+        if ((wordData[word] & mask) != 0) return false;
+        wordData[word] |= mask;
+        return true;
+    }
+
+private:
+    std::array<std::uint64_t, 64> inlineWords{};
+    std::vector<std::uint64_t> heapWords;
+    std::uint64_t* wordData = nullptr;
+    std::size_t wordCount = 0;
+};
+
+template <typename Matcher>
+const char* FindMatchingAttribute(const Reader& reader, std::uint64_t node, Matcher&& matches) {
+    std::uint64_t prev = 0;
+    for (std::uint64_t attribute = reader.FirstAttribute(node); attribute != 0; attribute = reader.NextAttribute(attribute)) {
+        if (attribute <= prev) throw std::logic_error("libSceXml: an attribute cycle was not measured");
+        prev = attribute;
+        const char* attributeName = reader.AttributeName(attribute);
+        if (attributeName == nullptr) throw std::logic_error("libSceXml: getAttribute on a record that is not an attribute was not measured");
+        if (matches(attributeName)) return reader.AttributeValue(attribute);
+    }
+    return nullptr;
 }
 
 }
@@ -92,9 +134,10 @@ std::uint64_t Reader::Sibling(std::uint64_t node) const {
 
 std::uint64_t Reader::LastChild(std::uint64_t node) const {
     std::uint64_t child = FirstChild(node);
-    std::set<std::uint64_t> seen;
+    std::uint64_t prev = 0;
     while (child != 0) {
-        if (!seen.insert(child).second) throw std::logic_error("libSceXml: a sibling cycle was not measured");
+        if (child <= prev) throw std::logic_error("libSceXml: a sibling cycle was not measured");
+        prev = child;
         const std::uint64_t next = Sibling(child);
         if (next == 0) return child;
         child = next;
@@ -112,15 +155,17 @@ std::uint64_t Reader::Parent(std::uint64_t node, int& status) const {
     if (buffers.nodes.empty()) return 0;
     const std::uint64_t root = PrologEnd();
     if (root == node) return 0;
-    std::set<std::uint64_t> seen;
-    const std::uint64_t found = Search(root, node, seen);
+    const std::uint64_t found = Search(root, node);
     if (found != 0) return found;
     status = StatusNodeNotFound;
     return 0;
 }
 
-std::uint64_t Reader::Search(std::uint64_t parent, std::uint64_t node, std::set<std::uint64_t>& seen) const {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> frames{{parent, FirstChild(parent)}};
+std::uint64_t Reader::Search(std::uint64_t parent, std::uint64_t node) const {
+    VisitedBits seen(buffers.nodes.size() + MeasuredTail + 1);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> frames;
+    frames.reserve(32);
+    frames.emplace_back(parent, FirstChild(parent));
     while (!frames.empty()) {
         const auto [owner, child] = frames.back();
         if (child == 0) {
@@ -128,7 +173,7 @@ std::uint64_t Reader::Search(std::uint64_t parent, std::uint64_t node, std::set<
             if (!frames.empty()) frames.back().second = Sibling(frames.back().second);
             continue;
         }
-        if (!seen.insert(child).second) throw std::logic_error("libSceXml: a node cycle was not measured");
+        if (!seen.Insert(child)) throw std::logic_error("libSceXml: a node cycle was not measured");
         if (child == node) return owner;
         frames.emplace_back(child, FirstChild(child));
     }
@@ -238,18 +283,11 @@ const char* Reader::Entity(std::uint64_t node) const {
 }
 
 const char* Reader::Attribute(std::uint64_t node, const char* name) const {
-    return Attribute(node, [name](const char* attributeName) { return std::strcmp(attributeName, name) == 0; });
+    return FindMatchingAttribute(*this, node, [name](const char* attributeName) { return std::strcmp(attributeName, name) == 0; });
 }
 
 const char* Reader::Attribute(std::uint64_t node, const std::function<bool(const char*)>& matches) const {
-    std::set<std::uint64_t> seen;
-    for (std::uint64_t attribute = FirstAttribute(node); attribute != 0; attribute = NextAttribute(attribute)) {
-        if (!seen.insert(attribute).second) throw std::logic_error("libSceXml: an attribute cycle was not measured");
-        const char* attributeName = AttributeName(attribute);
-        if (attributeName == nullptr) throw std::logic_error("libSceXml: getAttribute on a record that is not an attribute was not measured");
-        if (matches(attributeName)) return AttributeValue(attribute);
-    }
-    return nullptr;
+    return FindMatchingAttribute(*this, node, matches);
 }
 
 }
