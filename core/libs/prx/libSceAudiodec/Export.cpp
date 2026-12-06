@@ -62,6 +62,8 @@ struct Instance {
     std::uint32_t channels = 0;
     std::uint32_t sampleRate = 0;
     std::uint32_t surroundChannelInterleaveOrder = 0;
+    std::vector<std::uint8_t> auBuffer;
+    std::vector<std::uint8_t> pcmBuffer;
 };
 
 std::mutex g_mutex;
@@ -329,13 +331,15 @@ int32_t APS5_VABI sceAudiodecDecode(int32_t handle, AudiodecCtrl* ctrl) {
 
     constexpr std::size_t MaxCopyStep = 64 * 1024;
     const auto* au = static_cast<const std::uint8_t*>(auInfo.p_au_addr);
-    std::vector<std::uint8_t> auData;
+    auto& auData = instance->auBuffer;
+    auData.clear();
     for (std::size_t wanted; (wanted = instance->decoder->InputBytes(auData.data(), auData.size(), auInfo.ui_au_size)) > auData.size();) {
         const std::size_t old = auData.size();
         auData.resize(old + std::min(wanted - old, MaxCopyStep));
         if (!copyIn(auData.data() + old, au + old, auData.size() - old)) return ERROR_INVALID_AU_POINTER;
     }
-    std::vector<std::uint8_t> pcmData;
+    auto& pcmData = instance->pcmBuffer;
+    pcmData.clear();
 
     const Audiodec::DecodeResult decoded = instance->decoder->Decode(auData.data(), static_cast<std::uint32_t>(auData.size()),
                                                                      pcmData, pcmItem.ui_pcm_size);
