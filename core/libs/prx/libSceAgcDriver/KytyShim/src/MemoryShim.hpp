@@ -11,6 +11,7 @@ using RangeHook = void (*)(uint64_t vaddr, uint64_t size);
 [[noreturn]] void Fail(const char* format, ...);
 [[nodiscard]] bool ViewEnabled();
 [[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size);
+[[nodiscard]] bool IsBackedOrZero(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool InGuestSpace(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool OverlapsPrivate(uint64_t vaddr, uint64_t size);
 bool TryWriteBackedRuns(uint64_t vaddr, const void* data, uint64_t size);

@@ -1972,6 +1972,47 @@ const char* CheckWindowsSparseDirectRetirement(GraphicContext& graphics) {
 	return failure;
 }
 
+const char* CheckZeroPagesReadable() {
+	using namespace Libs::LibKernel::Memory;
+	constexpr uint64_t Address = WindowsSparseAddress;
+	constexpr uint64_t Bytes = 0x10000;
+	constexpr uint64_t Value = 0x3f1c9a6e5d27b480;
+	const auto limit = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+	int64_t physical = 0;
+	if (sceKernelAllocateDirectMemory(limit - 2 * Bytes, limit, Bytes, Bytes, 0, &physical) != 0) return "could not allocate the zero page fixture";
+	std::vector<uint64_t> words(2 * Bytes / sizeof(uint64_t), ~uint64_t {0});
+	const char* failure = nullptr;
+	const bool direct = MapWindowsDirectFixture(Address, Bytes, physical);
+	void* zero = reinterpret_cast<void*>(Address + Bytes);
+	const bool zero_mapped = direct && DoMapZero(&zero, Bytes, 0x10, 0x10) == 0 && reinterpret_cast<uint64_t>(zero) == Address + Bytes;
+	if (direct) *reinterpret_cast<uint64_t*>(Address) = Value;
+	if (!direct || !zero_mapped) {
+		failure = "could not map the direct and zero page fixture";
+	} else if (!IsBackingReadable(Address, Bytes) || !IsBackingOrZeroReadable(Address, Bytes)) {
+		failure = "direct pages were not readable";
+	} else if (IsBackingReadable(Address, 2 * Bytes) || IsBackingReadable(Address + Bytes, Bytes)) {
+		failure = "zero pages were reported as direct backing";
+	} else if (!IsBackingOrZeroReadable(Address, 2 * Bytes) || !IsBackingOrZeroReadable(Address + Bytes, Bytes)) {
+		failure = "zero pages were not readable";
+	} else if (IsBackingOrZeroReadable(Address + Bytes, 2 * Bytes) || IsBackingOrZeroReadable(Address + 2 * Bytes, Bytes)) {
+		failure = "unmapped pages were reported as readable";
+	} else if (!TryReadBackingOrZero(Address, words.data(), 2 * Bytes) || words.front() != Value ||
+	           words[Bytes / sizeof(uint64_t)] != 0 || words.back() != 0) {
+		failure = "direct and zero pages did not read as their data and zeros";
+	} else if (TryReadBackingOrZero(Address + Bytes, words.data(), 2 * Bytes)) {
+		failure = "a read past the zero pages succeeded";
+	}
+	const int zero_unmapped = zero_mapped ? sceKernelMunmap(Address + Bytes, Bytes) : 0;
+	const int direct_unmapped = direct ? sceKernelMunmap(Address, Bytes) : 0;
+	if (failure == nullptr && (IsBackingOrZeroReadable(Address, Bytes) || IsBackingOrZeroReadable(Address + Bytes, Bytes))) {
+		failure = "unmapped zero page fixture was still readable";
+	}
+	const int released = sceKernelReleaseDirectMemory(physical, Bytes);
+	if (failure == nullptr && (zero_unmapped != 0 || direct_unmapped != 0 || released != 0)) failure = "could not release the zero page fixture";
+	if (failure == nullptr) std::printf("%s: zero pages readable passed\n", Name);
+	return failure;
+}
+
 const char* CheckWindowsSparseDirectImport(GraphicContext& graphics, bool segmented) {
 	using namespace Libs::LibKernel::Memory;
 	constexpr uint64_t Piece = GuestHostView::PieceBytes;
@@ -2917,6 +2958,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckManyImports(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckAliasedImports(graphics);
 #ifdef _WIN32
+	if (failure == nullptr && g_skipped.empty()) failure = CheckZeroPagesReadable();
 	if (failure == nullptr && g_skipped.empty() && (segmented || sparse_mode == "observe")) {
 		failure = CheckWindowsSparseDirectImport(graphics, segmented);
 		if (failure == nullptr) failure = CheckWindowsSparseDirectFallback(graphics, address);

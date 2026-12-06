@@ -460,13 +460,13 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 		return IsUniformBytes(direct, mip_size, code) ? code : 0xff;
 	}
 	uint8_t code = 0;
-	if (!LibKernel::Memory::TryReadBacking(slice_addr, &code, sizeof(code))) {
+	if (!LibKernel::Memory::TryReadBackingOrZero(slice_addr, &code, sizeof(code))) {
 		readable = false;
 		return 0xff;
 	}
 	if (!DecodeColorClear(desc, code, clear.color)) return 0xff;
 	bytes.resize(mip_size);
-	if (!LibKernel::Memory::TryReadBacking(slice_addr, bytes.data(), bytes.size())) {
+	if (!LibKernel::Memory::TryReadBackingOrZero(slice_addr, bytes.data(), bytes.size())) {
 		readable = false;
 		return 0xff;
 	}
@@ -475,7 +475,7 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 
 [[nodiscard]] bool UncompressedColorCodes(uint64_t slice_addr, uint32_t mip_size, std::vector<uint8_t>& bytes) {
 	bytes.resize(mip_size);
-	return mip_size != 0 && LibKernel::Memory::TryReadBacking(slice_addr, bytes.data(), bytes.size()) &&
+	return mip_size != 0 && LibKernel::Memory::TryReadBackingOrZero(slice_addr, bytes.data(), bytes.size()) &&
 	       IsUniformBytes(bytes.data(), bytes.size(), 0xffu);
 }
 

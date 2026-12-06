@@ -136,6 +136,7 @@ int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool TryWriteBackingQwords(uint64_t vaddr, const uint64_t* values, uint32_t count, uint64_t stride);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+bool                   TryReadBackingOrZero(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] const void* FindBackingPointer(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_bytes);
@@ -210,6 +211,7 @@ struct AheadAroundReads {
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);
+bool                   IsBackingOrZeroReadable(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t BackingEpoch() noexcept;
 enum class BackingShare : uint8_t { Sole, Aliased, Private, Unmapped };
 [[nodiscard]] BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);

@@ -1319,11 +1319,11 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		    desc.info.metadata.kind != ImageMetadataKind::None ? desc.info.metadata.range : GuestRange {};
 	}
 	if (table_candidate &&
-	    ((!Libs::LibKernel::Memory::IsBackingReadable(desc.info.data.address, desc.info.data.size) &&
+	    ((!Libs::LibKernel::Memory::IsBackingOrZeroReadable(desc.info.data.address, desc.info.data.size) &&
 	      !texture_cache.IsRegionGpuModified(desc.info.data.address, desc.info.data.size)) ||
 	     (desc.info.metadata.kind != ImageMetadataKind::None &&
-	      !Libs::LibKernel::Memory::IsBackingReadable(desc.info.metadata.range.address,
-	                                                  desc.info.metadata.range.size)))) {
+	      !Libs::LibKernel::Memory::IsBackingOrZeroReadable(desc.info.metadata.range.address,
+	                                                        desc.info.metadata.range.size)))) {
 		NoteNullImage(NullImageCause::UnreadableMemory, pixel_format, view_format);
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
@@ -1717,12 +1717,12 @@ RenderExecutor::FindTableResolution(const ShaderRecompiler::IR::ImageResource& r
 bool RenderExecutor::TableElementBackingReadable(const TableElementResolution& element) {
 	const auto& data = element.range;
 	const bool  data_readable =
-	    Libs::LibKernel::Memory::IsBackingReadable(data.address, data.size) ||
+	    Libs::LibKernel::Memory::IsBackingOrZeroReadable(data.address, data.size) ||
 	    m_context.GetTextureCache().IsRegionGpuModified(data.address, data.size);
 	return data_readable &&
 	       (element.metadata_range.Empty() ||
-	        Libs::LibKernel::Memory::IsBackingReadable(element.metadata_range.address,
-	                                                   element.metadata_range.size));
+	        Libs::LibKernel::Memory::IsBackingOrZeroReadable(element.metadata_range.address,
+	                                                         element.metadata_range.size));
 }
 
 RenderExecutor::TableElementResolution&
