@@ -199,7 +199,8 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(progress_prs.measure(self.root, combined)["done"], 1)
 
     def test_custom_base_branch_is_forwarded_to_open_prs_and_fetch(self):
-        self.git("branch", "AnyKyty", self.base)
+        custom_base = self.branch(1, {"first": "1"})["sha"]
+        self.git("branch", "AnyKyty", custom_base)
         remote = Path(self.temp.name) / "fixture" / "repo.git"
         subprocess.run(["git", "clone", "-q", "--mirror", str(self.root), str(remote)], check=True)
         checkout = Path(self.temp.name) / "checkout"
@@ -209,7 +210,7 @@ class OpenPrProgressTests(unittest.TestCase):
             pulls, base = progress_prs.collect_open_prs("fixture/repo", checkout, base="AnyKyty")
         open_prs.assert_called_once_with("AnyKyty")
         self.assertEqual(pulls, {})
-        self.assertEqual(base, self.base)
+        self.assertEqual(base, custom_base)
 
     def test_cli_base_argument_defaults_to_main_and_accepts_override(self):
         output = Path(self.temp.name) / "out.json"
