@@ -142,6 +142,62 @@ public:
 	[[nodiscard]] bool     CollectChanges(std::vector<std::pair<uint32_t, uint32_t>>& changed) const;
 	[[nodiscard]] bool     FirstMismatch(uint32_t& index, uint64_t& address, uint32_t& size, uint32_t& old_value,
 	                                     uint32_t& new_value) const;
+	struct Checkpoint {
+		size_t                                    entries     = 0;
+		size_t                                    bytes       = 0;
+		size_t                                    flat_loads  = 0;
+		size_t                                    words       = 0;
+		size_t                                    refresh     = 0;
+		uint32_t                                  stage       = 0;
+		const ShaderRecompiler::IR::ResourcePlan* plan        = nullptr;
+		bool                                      failed      = false;
+		AheadRefusal                              refusal     = AheadRefusal::None;
+		StaleRead                                 stale       = StaleRead::None;
+		bool                                      gpu_written = false;
+		bool                                      around      = false;
+#if defined(ANYPS5_KYTY)
+		uint32_t                                  deferred_words     = 0;
+		uint32_t                                  deferred_gpu_words = 0;
+#endif
+	};
+	[[nodiscard]] Checkpoint SaveCheckpoint() const {
+		return {
+		    .entries     = m_entries.size(),
+		    .bytes       = m_bytes.size(),
+		    .flat_loads  = m_flat_loads.size(),
+		    .words       = m_words.size(),
+		    .refresh     = m_refresh.size(),
+		    .stage       = m_stage,
+		    .plan        = m_plan,
+		    .failed      = m_failed,
+		    .refusal     = m_refusal,
+		    .stale       = m_stale,
+		    .gpu_written = m_gpu_written,
+		    .around      = m_around,
+#if defined(ANYPS5_KYTY)
+		    .deferred_words     = m_deferred_words,
+		    .deferred_gpu_words = m_deferred_gpu_words,
+#endif
+		};
+	}
+	void RestoreCheckpoint(const Checkpoint& checkpoint) {
+		m_entries.resize(checkpoint.entries);
+		m_bytes.resize(checkpoint.bytes);
+		m_flat_loads.resize(checkpoint.flat_loads);
+		m_words.resize(checkpoint.words);
+		m_refresh.resize(checkpoint.refresh);
+		m_stage       = checkpoint.stage;
+		m_plan        = checkpoint.plan;
+		m_failed      = checkpoint.failed;
+		m_refusal     = checkpoint.refusal;
+		m_stale       = checkpoint.stale;
+		m_gpu_written = checkpoint.gpu_written;
+		m_around      = checkpoint.around;
+#if defined(ANYPS5_KYTY)
+		m_deferred_words     = checkpoint.deferred_words;
+		m_deferred_gpu_words = checkpoint.deferred_gpu_words;
+#endif
+	}
 
 private:
 	static constexpr uint64_t StrictCheckBytes = 64;
@@ -729,6 +785,8 @@ private:
 		std::deque<ShaderModule, MemoryTelemetry::PipelineAllocator<ShaderModule>>                     modules;
 		bool                                         skip_dispatch = false;
 		bool                                         serve_runtime_samplers = false;
+		bool                                         prefer_runtime_samplers = false;
+		bool                                         prefer_runtime_buffers  = false;
 		Common::SkipLog::Cause                               skip_cause = Common::SkipLog::Cause::Unknown;
 		bool                                         submit_ahead = false;
 		std::array<size_t, 2>                        last_module {SIZE_MAX, SIZE_MAX};

@@ -24,9 +24,8 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "prx/libc/include/Shutdown.hpp"
-#if defined(__linux__)
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/include/Api.hpp"
-#endif
 
 #include <spirv-tools/libspirv.hpp>
 #include <xxhash.h>
@@ -262,6 +261,49 @@ struct PipelineCacheTestAccess {
 	static void TryAcquireAndReleaseProgramLock(PipelineCache& cache) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		cache.LockPrograms();
 		cache.UnlockPrograms();
+	}
+	struct RuntimeRoutingState {
+		bool found                   = false;
+		bool modules_empty           = false;
+		bool prefer_runtime_samplers = false;
+		bool prefer_runtime_buffers  = false;
+		bool serve_runtime_samplers  = false;
+	};
+	static RuntimeRoutingState ProgramRouting(const PipelineCache& cache, ShaderType stage, uint64_t hash,
+	                                          bool runtime_buffers = false, bool runtime_samplers = false,
+	                                          bool generic = false) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		for (const auto& [key, program]: cache.m_program_cache) {
+			if (key.stage != stage || key.hash != hash) continue;
+			const auto switches = RuntimeDescriptorSwitches(key.static_state);
+			if (switches.runtime_buffers == runtime_buffers &&
+			    switches.runtime_samplers == runtime_samplers &&
+			    switches.generic_graphics == generic) {
+				return {.found                   = true,
+				        .modules_empty           = program.modules.empty(),
+				        .prefer_runtime_samplers = program.prefer_runtime_samplers,
+				        .prefer_runtime_buffers  = program.prefer_runtime_buffers,
+				        .serve_runtime_samplers  = program.serve_runtime_samplers};
+			}
+		}
+		return {};
+	}
+	static void SetProgramSkipDispatch(PipelineCache& cache, ShaderType stage, uint64_t hash,
+	                                   bool runtime_buffers, bool runtime_samplers, bool skip)
+	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		for (auto& [key, program]: cache.m_program_cache) {
+			if (key.stage != stage || key.hash != hash) continue;
+			const auto switches = RuntimeDescriptorSwitches(key.static_state);
+			if (switches.runtime_buffers == runtime_buffers &&
+			    switches.runtime_samplers == runtime_samplers &&
+			    !switches.generic_graphics) {
+				program.skip_dispatch = skip;
+			}
+		}
+	}
+	static bool ResolveGraphics(PipelineCache& cache, const HW::Context& context, const HW::UserConfig& user_config,
+	                            const HW::Shader& shaders, DrawRenderState& state, bool prefer_generic)
+	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		return cache.ResolveGraphicsPrograms(context, user_config, shaders, state, nullptr, prefer_generic);
 	}
 };
 
@@ -2058,6 +2100,8 @@ void GenericGraphicsUnlocksProgramLock(GraphicContext& graphics) {
 	      "unlocked generic graphics lookup did not return the seeded generic module");
 }
 
+void CachedRuntimeDescriptorRouting(GraphicContext& graphics);
+
 int Run(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
@@ -2121,7 +2165,329 @@ int Run(GraphicContext& graphics) {
 	TestShaderStoreIndexTailCatchup(graphics);
 	DriverCacheHitOnGraphicsCreateIsRestored(graphics);
 	GenericGraphicsUnlocksProgramLock(graphics);
+	CachedRuntimeDescriptorRouting(graphics);
 	return g_failures != 0 ? 1 : 0;
+}
+
+void CachedRuntimeDescriptorRouting(GraphicContext& graphics) {
+	constexpr uint64_t GuestBytes      = 0x200000u;
+	constexpr int      CpuReadWrite    = 0x03;
+	constexpr uint32_t FormatTexture   = static_cast<uint32_t>(Prospero::BufferFormat::k8UScaled);
+	constexpr uint32_t Format32UInt    = 20u;
+	constexpr uint32_t Format32x3Float = 74u;
+	constexpr uint32_t SwizzleXyzw     = 0xfacu;
+	constexpr uint32_t RowStride       = 120u;
+	constexpr uint32_t RowOffset       = 8u;
+	constexpr std::array<uint32_t, 18> SamplerTableWords {
+	    0xbe940b02u, 0x8714ff14u, 0x0001ffffu, 0x8f158414u, 0xf4280606u, 0x2a000000u,
+	    0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0x7e0802f0u, 0x7e0a02f0u, 0x7e0c0280u,
+	    0xf09c0f08u, 0x00c20004u, 0xbf8c3f70u, 0xe0781000u, 0x80010006u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 25> RowLoopWords {
+	    0x7e0e0300u, 0x7e100280u, 0x7e120280u, 0x7e140280u, 0x340c0084u, 0xbe8d0380u, 0xbf0a0c0du,
+	    0xbf84000eu, 0x930eff0du, 0x00000078u, 0x800e880eu, 0xf4280200u, 0x1c000000u, 0xbf8cc07fu,
+	    0xe0082000u, 0x80020007u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x800d810du,
+	    0xbf82fff0u, 0xe07c1000u, 0x80010806u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 16> VertexWords {
+	    0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u,
+	    0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+	};
+	auto sampler_pixel_words = SamplerTableWords;
+	sampler_pixel_words[15] = 0xf800180fu;
+	sampler_pixel_words[16] = 0x03020100u;
+
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, GuestBytes, CpuReadWrite, 0) == 0 && guest != nullptr,
+	        "could not map guest test memory for runtime descriptor routing");
+	struct GuestMappingGuard {
+		uint64_t address = 0;
+		uint64_t bytes   = 0;
+		~GuestMappingGuard() {
+			if (address != 0) (void)sceKernelMunmap(address, bytes);
+		}
+	} const mapping_guard {reinterpret_cast<uint64_t>(guest), GuestBytes};
+	std::memset(guest, 0, GuestBytes);
+
+	const auto base            = mapping_guard.address;
+	const auto cs_sampler_code = base + 0x1000u;
+	const auto cs_buffer_code  = base + 0x2000u;
+	const auto vs_code         = base + 0x3000u;
+	const auto ps_code         = base + 0x4000u;
+	const auto srt_addr        = base + 0x10000u;
+	const auto tex_addr        = base + 0x18000u;
+	const auto vertex_addr     = base + 0x20000u;
+	const auto table_addr      = base + 0x40000u;
+	const auto out_addr        = base + 0x1e0000u;
+
+	const auto poke32 = [](uint64_t address, uint32_t value) {
+		std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(value));
+	};
+	const auto make_sharp = [](uint64_t address, uint32_t records, uint32_t format, uint32_t swizzle, uint32_t select) {
+		return std::array<uint32_t, 4> {
+		    static_cast<uint32_t>(address), static_cast<uint32_t>((address >> 32u) & 0xffffu), records,
+		    swizzle | (format << 12u) | (1u << 24u) | (select << 28u)};
+	};
+	const auto make_vertices = [](uint64_t address, uint32_t swizzle) {
+		return std::array<uint32_t, 4> {
+		    static_cast<uint32_t>(address), static_cast<uint32_t>((address >> 32u) & 0xffffu) | (12u << 16u), 64u,
+		    swizzle | (Format32x3Float << 12u)};
+	};
+	const auto select = [](uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+		return x | (y << 3u) | (z << 6u) | (w << 9u);
+	};
+
+	std::memcpy(reinterpret_cast<void*>(cs_sampler_code), SamplerTableWords.data(), sizeof(SamplerTableWords));
+	std::memcpy(reinterpret_cast<void*>(cs_buffer_code), RowLoopWords.data(), sizeof(RowLoopWords));
+	std::memcpy(reinterpret_cast<void*>(vs_code), VertexWords.data(), sizeof(VertexWords));
+	std::memcpy(reinterpret_cast<void*>(ps_code), sampler_pixel_words.data(),
+	            sampler_pixel_words.size() * sizeof(uint32_t));
+	static Libs::Graphics::ShaderUserData vs_user_data {};
+	static Libs::Graphics::ShaderUserData ps_user_data {};
+	ShaderMapUserData(cs_sampler_code,
+	                  {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(SamplerTableWords)});
+	ShaderMapUserData(cs_buffer_code,
+	                  {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(RowLoopWords)});
+	ShaderMapUserData(vs_code, {.type            = Prospero::ShaderBinaryType::kGs,
+	                            .user_data       = &vs_user_data,
+	                            .code_size_bytes = sizeof(VertexWords)});
+	ShaderMapUserData(ps_code, {.type            = Prospero::ShaderBinaryType::kPs,
+	                            .user_data       = &ps_user_data,
+	                            .code_size_bytes = static_cast<uint32_t>(sampler_pixel_words.size() * sizeof(uint32_t))});
+
+	const auto make_tsharp = [&](uint32_t swizzle) {
+		const auto tex_base = tex_addr >> 8u;
+		return std::array<uint32_t, 8> {
+		    static_cast<uint32_t>(tex_base),
+		    static_cast<uint32_t>((tex_base >> 32u) & 0xffu) | (FormatTexture << 20u) | (3u << 30u),
+		    15u,
+		    swizzle | (9u << 28u),
+		    0u,
+		    0u,
+		    0u,
+		    0u,
+		};
+	};
+	const auto write_tsharp = [&](const std::array<uint32_t, 8>& tsharp) {
+		for (uint32_t word = 0; word < 8u; ++word) poke32(srt_addr + word * 4u, tsharp[word]);
+	};
+	const auto tsharp_rt  = make_tsharp(select(6u, 5u, 4u, 7u));
+	const auto tsharp_ord = make_tsharp(SwizzleXyzw);
+	poke32(table_addr, 0x12u);
+
+	const std::array<std::array<uint32_t, 4>, 2> rows {
+	    make_vertices(vertex_addr, SwizzleXyzw),
+	    make_vertices(vertex_addr, select(4u, 5u, 3u, 7u)),
+	};
+	for (uint32_t row = 0; row < rows.size(); ++row) {
+		for (uint32_t word = 0; word < 4u; ++word) {
+			poke32(vertex_addr + 0x1000u + RowOffset + row * RowStride + word * 4u, rows[row][word]);
+		}
+	}
+
+	std::vector<DeferredHeapRequest> heap_requests;
+	DeferredImageHeap                heap(heap_requests, false);
+	PipelineCache                    cache(graphics, &heap, {}, true, 1, 1);
+
+	{
+		const auto cs_hash = ShaderHashAt(cs_sampler_code);
+		HW::ComputeShaderInfo regs {};
+		regs.cs_regs.data_addr    = cs_sampler_code;
+		regs.cs_regs.wave_size    = 64;
+		regs.cs_regs.num_thread_x = 64;
+		regs.cs_regs.num_thread_y = 1;
+		regs.cs_regs.num_thread_z = 1;
+		regs.cs_regs.user_sgpr    = 16;
+		regs.cs_user_sgpr.value[0] = static_cast<uint32_t>(srt_addr);
+		regs.cs_user_sgpr.value[1] = static_cast<uint32_t>(srt_addr >> 32u);
+		regs.cs_user_sgpr.value[2] = 0u;
+		const auto output          = make_sharp(out_addr, 64u * 16u, Format32UInt, SwizzleXyzw, 3u);
+		std::copy(output.begin(), output.end(), regs.cs_user_sgpr.value + 4);
+		const auto set_sampler_table = [&](uint32_t records) {
+			const auto table = make_sharp(table_addr, records, Format32UInt, SwizzleXyzw, 3u);
+			std::copy(table.begin(), table.end(), regs.cs_user_sgpr.value + 12);
+		};
+
+		write_tsharp(tsharp_rt);
+		set_sampler_table(0x100020u);
+		ShaderComputeInputInfo input1 {};
+		const auto*            first = cache.GetComputeProgram(regs, input1);
+		Require(first != nullptr, "compute runtime sampler fallback did not return a module");
+		const auto base_state =
+		    Access::ProgramRouting(cache, ShaderType::Compute, cs_hash, false, false, false);
+		Check(base_state.found && base_state.modules_empty && base_state.prefer_runtime_samplers,
+		      "compute runtime sampler routing was not cached on the empty base program");
+		ShaderComputeInputInfo input2 {};
+		Check(cache.GetComputeProgram(regs, input2) == first,
+		      "cached compute runtime sampler routing did not reuse the sister module");
+		ShaderComputeInputInfo input3 {};
+		ProgramResolution      ahead3;
+		const auto*            ahead_mod = cache.GetComputeProgramAhead(regs, input3, ahead3);
+		Check(ahead_mod == first && !ahead3.reads.Failed(),
+		      "compute ahead lookup did not resolve through cached prefer_runtime_samplers");
+
+		poke32(table_addr + 16u, 0x24u);
+		set_sampler_table(0x100040u);
+		ShaderComputeInputInfo input4 {};
+		Check(cache.GetComputeProgram(regs, input4) == first,
+		      "compute runtime sampler routing did not survive a sampler table change");
+		ShaderComputeInputInfo input5 {};
+		ProgramResolution      ahead5;
+		Check(cache.GetComputeProgramAhead(regs, input5, ahead5) == first && !ahead5.reads.Failed(),
+		      "compute ahead lookup did not resolve through cached runtime routing after table change");
+
+		write_tsharp(tsharp_ord);
+		set_sampler_table(0x40u);
+		Access::SetProgramSkipDispatch(cache, ShaderType::Compute, cs_hash, false, true, true);
+		ShaderComputeInputInfo input6 {};
+		const auto*            ordinary = cache.GetComputeProgram(regs, input6);
+		Require(ordinary != nullptr && ordinary != first,
+		        "compute execute recovery did not fall back to the ordinary module when runtime routing failed");
+		const auto cleared_state =
+		    Access::ProgramRouting(cache, ShaderType::Compute, cs_hash, false, false, false);
+		Check(cleared_state.found && !cleared_state.prefer_runtime_samplers && !cleared_state.modules_empty,
+		      "compute execute recovery did not clear prefer_runtime_samplers");
+
+		Access::SetProgramSkipDispatch(cache, ShaderType::Compute, cs_hash, false, true, false);
+		write_tsharp(tsharp_rt);
+		set_sampler_table(0x100020u);
+		ShaderComputeInputInfo input7 {};
+		Check(cache.GetComputeProgram(regs, input7) == first,
+		      "compute runtime sampler routing did not re-engage on a huge table");
+		Check(Access::ProgramRouting(cache, ShaderType::Compute, cs_hash, false, false, false).prefer_runtime_samplers,
+		      "compute runtime sampler hint was not re-set after fallback");
+
+		write_tsharp(tsharp_ord);
+		set_sampler_table(0x40u);
+		ShaderComputeInputInfo input8 {};
+		ProgramResolution      ahead8;
+		const auto*            recovered_ahead = cache.GetComputeProgramAhead(regs, input8, ahead8);
+		Check(recovered_ahead == ordinary && !ahead8.reads.Failed(),
+		      "compute ahead lookup did not fall back cleanly from hinted runtime routing to the ordinary module");
+	}
+
+	if (graphics.subgroup_size == 0u || graphics.subgroup_size >= 32u) {
+		HW::ComputeShaderInfo regs {};
+		regs.cs_regs.data_addr    = cs_buffer_code;
+		regs.cs_regs.wave_size    = 64;
+		regs.cs_regs.num_thread_x = 64;
+		regs.cs_regs.num_thread_y = 1;
+		regs.cs_regs.num_thread_z = 1;
+		regs.cs_regs.user_sgpr    = 16;
+		const auto table           = make_sharp(vertex_addr + 0x1000u, 0x1000u, Format32UInt, SwizzleXyzw, 3u);
+		const auto output          = make_sharp(out_addr, 64u * 16u, Format32UInt, SwizzleXyzw, 3u);
+		std::copy(table.begin(), table.end(), regs.cs_user_sgpr.value);
+		std::copy(output.begin(), output.end(), regs.cs_user_sgpr.value + 4);
+		regs.cs_user_sgpr.value[12] = static_cast<uint32_t>(rows.size());
+
+		ShaderComputeInputInfo input1 {};
+		const auto*            first = cache.GetComputeProgram(regs, input1);
+		Require(first != nullptr, "compute runtime buffer fallback did not return a module");
+		const auto base_state =
+		    Access::ProgramRouting(cache, ShaderType::Compute, ShaderHashAt(cs_buffer_code), false, false, false);
+		Check(base_state.found && base_state.modules_empty && base_state.prefer_runtime_buffers,
+		      "compute runtime buffer routing was not cached on the empty base program");
+		ShaderComputeInputInfo input2 {};
+		Check(cache.GetComputeProgram(regs, input2) == first,
+		      "cached compute runtime buffer routing did not reuse the sister module");
+		ShaderComputeInputInfo input3 {};
+		ProgramResolution      ahead;
+		const auto*            ahead_mod = cache.GetComputeProgramAhead(regs, input3, ahead);
+		Check(ahead_mod == first && !ahead.reads.Failed(),
+		      "compute ahead lookup did not resolve through cached prefer_runtime_buffers");
+	} else {
+		std::printf("kyty_shim_runtime_descriptor_routing: skipped compute runtime_buffers on host subgroup size %u\n",
+		            graphics.subgroup_size);
+	}
+
+	{
+		const auto     ps_hash = ShaderHashAt(ps_code);
+		HW::Context    ctx;
+		HW::UserConfig ucfg;
+		HW::Shader     sh;
+		ctx.SetShaderMask(0xfu);
+		ctx.SetRenderTargetMask(0xfu);
+		ctx.SetTargetOutputMode(0u, 1u);
+		ctx.SetColorControl({.mode = 1u});
+		ucfg.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+		sh.SetEsShaderBase(vs_code);
+		sh.SetGsShaderResource2({.user_sgpr = 1u});
+		sh.SetPsShaderBase(ps_code);
+		sh.SetPsShaderResource2({.user_sgpr = 16u});
+		sh.SetPsUserSgpr(0u, static_cast<uint32_t>(srt_addr));
+		sh.SetPsUserSgpr(1u, static_cast<uint32_t>(srt_addr >> 32u));
+		sh.SetPsUserSgpr(2u, 0u);
+		const auto set_ps_sampler_table = [&](uint32_t records) {
+			const auto table = make_sharp(table_addr, records, Format32UInt, SwizzleXyzw, 3u);
+			for (uint32_t w = 0; w < 4u; ++w) sh.SetPsUserSgpr(12u + w, table[w]);
+		};
+
+		write_tsharp(tsharp_rt);
+		set_ps_sampler_table(0x100020u);
+		DrawRenderState state1;
+		Require(Access::ResolveGraphics(cache, ctx, ucfg, sh, state1, false) &&
+		            state1.ps_input_info.stage.module != nullptr,
+		        "graphics runtime sampler fallback did not return a pixel module");
+		const auto* first_ps = state1.ps_input_info.stage.module;
+		const auto  base_state =
+		    Access::ProgramRouting(cache, ShaderType::Pixel, ps_hash, false, false, false);
+		Check(base_state.found && base_state.modules_empty && base_state.prefer_runtime_samplers,
+		      "graphics runtime sampler routing was not cached on the empty base program");
+		DrawRenderState state2;
+		Require(Access::ResolveGraphics(cache, ctx, ucfg, sh, state2, false),
+		        "cached graphics runtime sampler lookup returned no modules");
+		Check(state2.ps_input_info.stage.module == first_ps,
+		        "cached graphics runtime sampler routing did not reuse the sister module");
+		DrawRenderState   state3;
+		ProgramResolution ahead3;
+		Check(cache.GetGraphicsProgramsAhead(ctx, ucfg, sh, state3, ahead3) && !ahead3.reads.Failed() &&
+		          state3.ps_input_info.stage.module == first_ps,
+		      "graphics ahead lookup did not resolve through cached prefer_runtime_samplers");
+
+		poke32(table_addr + 32u, 0x36u);
+		set_ps_sampler_table(0x100040u);
+		DrawRenderState state4;
+		Require(Access::ResolveGraphics(cache, ctx, ucfg, sh, state4, false) &&
+		            state4.ps_input_info.stage.module == first_ps,
+		        "graphics runtime sampler routing did not survive a sampler table change");
+		DrawRenderState   state5;
+		ProgramResolution ahead5;
+		Check(cache.GetGraphicsProgramsAhead(ctx, ucfg, sh, state5, ahead5) && !ahead5.reads.Failed() &&
+		          state5.ps_input_info.stage.module == first_ps,
+		      "graphics ahead lookup did not resolve through cached runtime routing after table change");
+
+		write_tsharp(tsharp_ord);
+		set_ps_sampler_table(0x40u);
+		Access::SetProgramSkipDispatch(cache, ShaderType::Pixel, ps_hash, false, true, true);
+		DrawRenderState state6;
+		Require(Access::ResolveGraphics(cache, ctx, ucfg, sh, state6, false) &&
+		            state6.ps_input_info.stage.module != nullptr &&
+		            state6.ps_input_info.stage.module != first_ps,
+		        "graphics execute recovery did not fall back to the ordinary module when runtime routing failed");
+		const auto* ordinary_ps = state6.ps_input_info.stage.module;
+		const auto  cleared_state =
+		    Access::ProgramRouting(cache, ShaderType::Pixel, ps_hash, false, false, false);
+		Check(cleared_state.found && !cleared_state.prefer_runtime_samplers && !cleared_state.modules_empty,
+		      "graphics execute recovery did not clear prefer_runtime_samplers");
+
+		Access::SetProgramSkipDispatch(cache, ShaderType::Pixel, ps_hash, false, true, false);
+		write_tsharp(tsharp_rt);
+		set_ps_sampler_table(0x100020u);
+		DrawRenderState state7;
+		Require(Access::ResolveGraphics(cache, ctx, ucfg, sh, state7, false) &&
+		            state7.ps_input_info.stage.module == first_ps,
+		        "graphics runtime sampler routing did not re-engage on a huge table");
+		Check(Access::ProgramRouting(cache, ShaderType::Pixel, ps_hash, false, false, false).prefer_runtime_samplers,
+		      "graphics runtime sampler hint was not re-set after fallback");
+
+		write_tsharp(tsharp_ord);
+		set_ps_sampler_table(0x40u);
+		DrawRenderState   state8;
+		ProgramResolution ahead8;
+		Check(cache.GetGraphicsProgramsAhead(ctx, ucfg, sh, state8, ahead8) && !ahead8.reads.Failed() &&
+		          state8.ps_input_info.stage.module == ordinary_ps,
+		      "graphics ahead lookup did not fall back cleanly from hinted runtime routing to the ordinary module");
+	}
 }
 
 #if defined(__linux__)
@@ -2286,6 +2652,43 @@ extern "C" int RunKytyGenericGraphicsUnlockTest() {
 			return required ? 1 : 77;
 		}
 		GenericGraphicsUnlocksProgramLock(gpu.graphics);
+		if (g_failures != 0) return 1;
+		std::printf("%s: ok\n", name);
+		return 0;
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "FAILED: %s: %s\n", name, error.what());
+		return 1;
+	}
+}
+
+extern "C" int RunKytyRuntimeDescriptorRoutingTest() {
+	constexpr const char* name = "kyty_shim_runtime_descriptor_routing";
+	try {
+		const Common::SoftExitScope soft_exit;
+		Common::InitializeThreads();
+		KytyShim::StartRuntime();
+		KytyShimTests::TestVulkanDevice gpu;
+		if (const auto* unavailable = gpu.InitializeWithUniformBufferStandardLayout(true, false)) {
+			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
+			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", name, required ? "FAILED" : "skipped",
+			             unavailable);
+			return required ? 1 : 77;
+		}
+		struct HeapLayoutGuard {
+			GraphicContext& graphics;
+			~HeapLayoutGuard() {
+				if (graphics.image_heap_layout) {
+					graphics.device.destroyDescriptorSetLayout(graphics.image_heap_layout, nullptr);
+					graphics.image_heap_layout = nullptr;
+				}
+			}
+		} const heap_layout_guard {gpu.graphics};
+		gpu.graphics.image_heap_layout = ImageHeap::CreateLayout(gpu.graphics);
+		vk::PhysicalDeviceVulkan11Properties properties11 {};
+		vk::PhysicalDeviceProperties2        properties2 {.pNext = &properties11};
+		gpu.graphics.physical_device.getProperties2(&properties2);
+		gpu.graphics.subgroup_size = properties11.subgroupSize;
+		CachedRuntimeDescriptorRouting(gpu.graphics);
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", name);
 		return 0;
