@@ -200,6 +200,215 @@ inline constexpr auto kPrefixTable = MakePrefixTable();
 inline constexpr auto kOneByteTable = MakeOneByteTable();
 inline constexpr auto kTwoByteTable = MakeTwoByteTable();
 
+enum FastKind : std::uint8_t {
+    FastNone = 0,
+    FastPlain1 = 1,
+    FastRet = 2,
+    FastRel8 = 3,
+    FastRel32 = 4,
+    FastMovRegImm = 5,
+    FastModRm0 = 6,
+    FastModRmLea = 7,
+    FastModRmImm8 = 8,
+    FastModRmImm32 = 9,
+};
+
+constexpr std::array<std::uint8_t, 256> MakeFastOneByteTable() {
+    std::array<std::uint8_t, 256> t{};
+    for (std::uint16_t b = OneByteModRmRangeAMin; b <= OneByteModRmRangeAMax; ++b) t[b] = FastModRm0;
+    for (std::uint16_t b = OneByteModRmRangeBMin; b <= OneByteModRmRangeBMax; ++b) t[b] = FastModRm0;
+    for (std::uint16_t b = OneByteModRmRangeCMin; b <= OneByteModRmRangeCMax; ++b) t[b] = FastModRm0;
+    for (std::uint16_t b = OneByteModRmRangeDMin; b <= OneByteModRmRangeDMax; ++b) t[b] = FastModRm0;
+    for (std::uint16_t b = OneByteModRmRangeEMin; b <= OneByteModRmRangeEMax; ++b) t[b] = FastModRm0;
+    for (std::uint16_t b = OneByteModRmRangeFMin; b <= OneByteModRmRangeFMax; ++b) t[b] = FastModRm0;
+    for (std::uint16_t b = OneByteModRmRangeGMin; b <= OneByteModRmRangeGMax; ++b) t[b] = FastModRm0;
+    for (std::uint16_t b = OneByteModRmRangeHMin; b <= OneByteModRmRangeHMax; ++b) t[b] = FastModRm0;
+    t[OneByteMovsxd] = FastModRm0;
+    for (std::uint16_t b = OneByteModRmRangeIMin; b <= OneByteModRmRangeIMax; ++b) t[b] = FastModRm0;
+    t[OneByteLea] = FastModRmLea;
+    t[XopPrefix] = FastNone;
+    t[OneByteShiftRm8By1] = FastModRm0;
+    t[OneByteShiftRmBy1] = FastModRm0;
+    t[OneByteShiftRm8ByCl] = FastModRm0;
+    t[OneByteShiftRmByCl] = FastModRm0;
+    for (std::uint16_t b = OneByteX87Min; b <= OneByteX87Max; ++b) t[b] = FastModRm0;
+
+    t[OneByteImm8AluCmp] = FastModRmImm8;
+    t[OneByteImm8Grp1] = FastModRmImm8;
+    t[OneByteImulRm32Imm8] = FastModRmImm8;
+    t[OneByteGrp2Rm8Imm8] = FastModRmImm8;
+    t[OneByteGrp2RmImm8] = FastModRmImm8;
+    t[OneByteMovImm8] = FastModRmImm8;
+
+    t[OneByteImm32AluCmp] = FastModRmImm32;
+    t[OneByteMovImm32] = FastModRmImm32;
+    t[OneByteImulRm32Imm32] = FastModRmImm32;
+
+    for (std::uint16_t b = 0x50; b <= 0x5F; ++b) t[b] = FastPlain1;
+    t[0x90] = FastPlain1;
+    t[0x98] = FastPlain1;
+    t[0x99] = FastPlain1;
+    t[0x9C] = FastPlain1;
+    t[0x9D] = FastPlain1;
+    t[0x9E] = FastPlain1;
+    t[0x9F] = FastPlain1;
+    t[0xC9] = FastPlain1;
+    t[0xF8] = FastPlain1;
+    t[0xF9] = FastPlain1;
+    t[0xFA] = FastPlain1;
+    t[0xFB] = FastPlain1;
+    t[0xFC] = FastPlain1;
+    t[0xFD] = FastPlain1;
+    t[0xC3] = FastRet;
+
+    for (std::uint16_t b = OneByteJccRel8Min; b <= OneByteJccRel8Max; ++b) t[b] = FastRel8;
+    t[OneByteJmpRel8] = FastRel8;
+    t[OneByteJrcxz] = FastRel8;
+    for (std::uint16_t b = OneByteLoop; b <= OneByteLoopMax; ++b) t[b] = FastRel8;
+
+    t[OneByteCallRel32] = FastRel32;
+    t[OneByteJmpRel32] = FastRel32;
+
+    for (std::uint16_t b = OneByteMovImm32RegMin; b <= OneByteMovImm32RegMax; ++b) t[b] = FastMovRegImm;
+    return t;
+}
+
+constexpr std::array<std::uint8_t, 256> MakeModRmExtraLenTable() {
+    std::array<std::uint8_t, 256> t{};
+    for (std::uint16_t modrm = 0; modrm < 256; ++modrm) {
+        const std::uint8_t mod = static_cast<std::uint8_t>(modrm >> 6);
+        const std::uint8_t rm = static_cast<std::uint8_t>(modrm & 7);
+        std::uint8_t extra = 0;
+        if (mod != 3 && rm == 4) extra += 1;
+        if (mod == 1) extra += 1;
+        else if (mod == 2 || (mod == 0 && rm == 5)) extra += 4;
+        t[modrm] = extra;
+    }
+    return t;
+}
+
+inline constexpr auto kFastOneByteTable = MakeFastOneByteTable();
+inline constexpr auto kModRmExtraLen = MakeModRmExtraLenTable();
+
+inline bool TryDecodeFast(const std::uint8_t* data, std::size_t available, DecodedInstructionInfo& info, std::size_t& outLen) {
+    if (available < kMaxInstructionLength)
+        return false;
+    const std::uint8_t b0 = data[0];
+    const std::size_t hasRex = (b0 >= RexMin && b0 <= RexMax) ? 1 : 0;
+    const std::uint8_t op = data[hasRex];
+    const std::uint8_t kind = kFastOneByteTable[op];
+    if (kind == FastNone)
+        return false;
+
+    if (kind >= FastModRm0) {
+        const std::size_t modrmPos = hasRex + 1;
+        const std::uint8_t modrm = data[modrmPos];
+        const std::size_t sibDisp32 = ((modrm & 0xC7) == 0x04 && (data[modrmPos + 1] & SibBaseMask) == SibBaseDisp32) ? Disp32Size : 0;
+        const std::size_t imm = kind == FastModRmImm8 ? ImmSize8 : (kind == FastModRmImm32 ? ImmSize32 : 0);
+        const std::size_t len = modrmPos + 1 + kModRmExtraLen[modrm] + sibDisp32 + imm;
+        const std::uint8_t mod = static_cast<std::uint8_t>(modrm >> ModRmModShift);
+        const std::uint8_t rm = static_cast<std::uint8_t>(modrm & ModRmRmMask);
+        const bool ripRel = (mod == ModRmModIndirect && rm == ModRmRmRipRelative);
+        info.Length = len;
+        info.FlowKind = ControlFlowKind::Sequential;
+        info.OpcodeOffset = hasRex;
+        info.Opcode = op;
+        info.RexPrefix = hasRex ? b0 : 0;
+        info.HasModRm = true;
+        info.ModRmByte = modrm;
+        info.ModRmOffset = modrmPos;
+        info.ModRmRegField = static_cast<std::uint8_t>((modrm >> ModRmRegShift) & ModRmRegMask);
+        info.HasMemoryOperand = (mod != ModRmModRegister) && (kind != FastModRmLea);
+        info.HasRipRelativeDisp = ripRel;
+        info.RipRelativeDispOffset = ripRel ? modrmPos + 1 : 0;
+        outLen = len;
+        return true;
+    }
+
+    if (kind == FastPlain1) {
+        const std::size_t len = hasRex + 1;
+        info.Length = len;
+        info.FlowKind = ControlFlowKind::Sequential;
+        info.OpcodeOffset = hasRex;
+        info.Opcode = op;
+        info.RexPrefix = hasRex ? b0 : 0;
+        outLen = len;
+        return true;
+    }
+
+    if (kind == FastRel8) {
+        const std::size_t len = hasRex + 2;
+        info.Length = len;
+        info.FlowKind = op == OneByteJmpRel8 ? ControlFlowKind::UnconditionalJump : ControlFlowKind::ConditionalBranch;
+        info.OpcodeOffset = hasRex;
+        info.Opcode = op;
+        info.RexPrefix = hasRex ? b0 : 0;
+        info.HasBranchTarget = true;
+        info.BranchDisp = static_cast<std::int8_t>(data[hasRex + 1]);
+        outLen = len;
+        return true;
+    }
+
+    if (kind == FastRel32) {
+        const std::size_t len = hasRex + 5;
+        std::int32_t disp = 0;
+        std::memcpy(&disp, data + hasRex + 1, 4);
+        info.Length = len;
+        info.FlowKind = op == OneByteCallRel32 ? ControlFlowKind::Call : ControlFlowKind::UnconditionalJump;
+        info.OpcodeOffset = hasRex;
+        info.Opcode = op;
+        info.RexPrefix = hasRex ? b0 : 0;
+        info.HasBranchTarget = true;
+        info.BranchDisp = disp;
+        outLen = len;
+        return true;
+    }
+
+    if (kind == FastMovRegImm) {
+        const std::uint8_t rex = hasRex ? b0 : 0;
+        const std::size_t len = hasRex + 1 + ((rex & RexWBit) != 0 ? ImmSize64 : ImmSize32);
+        info.Length = len;
+        info.FlowKind = ControlFlowKind::Sequential;
+        info.OpcodeOffset = hasRex;
+        info.Opcode = op;
+        info.RexPrefix = rex;
+        outLen = len;
+        return true;
+    }
+
+    const std::size_t len = hasRex + 1;
+    info.Length = len;
+    info.FlowKind = ControlFlowKind::Return;
+    info.OpcodeOffset = hasRex;
+    info.Opcode = op;
+    info.RexPrefix = hasRex ? b0 : 0;
+    outLen = len;
+    return true;
+}
+
+inline std::size_t TryDecodeLengthFast(const std::uint8_t* data, std::size_t available) {
+    if (available < kMaxInstructionLength)
+        return 0;
+    const std::uint8_t b0 = data[0];
+    const std::size_t hasRex = (b0 >= RexMin && b0 <= RexMax) ? 1 : 0;
+    const std::uint8_t op = data[hasRex];
+    const std::uint8_t kind = kFastOneByteTable[op];
+    if (kind == FastNone)
+        return 0;
+    if (kind >= FastModRm0) {
+        const std::size_t modrmPos = hasRex + 1;
+        const std::uint8_t modrm = data[modrmPos];
+        const std::size_t sibDisp32 = ((modrm & 0xC7) == 0x04 && (data[modrmPos + 1] & SibBaseMask) == SibBaseDisp32) ? Disp32Size : 0;
+        const std::size_t imm = kind == FastModRmImm8 ? ImmSize8 : (kind == FastModRmImm32 ? ImmSize32 : 0);
+        return modrmPos + 1 + kModRmExtraLen[modrm] + sibDisp32 + imm;
+    }
+    if (kind <= FastRet) return hasRex + 1;
+    if (kind == FastRel8) return hasRex + 2;
+    if (kind == FastRel32) return hasRex + 5;
+    const std::uint8_t rex = hasRex ? b0 : 0;
+    return hasRex + 1 + ((rex & RexWBit) != 0 ? ImmSize64 : ImmSize32);
+}
+
 template<bool FillInfo>
 std::size_t DecodeImpl(const std::uint8_t* data, std::size_t available, DecodedInstructionInfo& info) {
     std::size_t pos = 0;
@@ -550,6 +759,8 @@ std::size_t DecodeImpl(const std::uint8_t* data, std::size_t available, DecodedI
 }
 
 std::size_t X64InstructionDecoder::Decode(const std::uint8_t* data, std::size_t available) const {
+    if (const std::size_t fastLen = TryDecodeLengthFast(data, available); fastLen != 0)
+        return fastLen;
     DecodedInstructionInfo unused{};
     return DecodeImpl<false>(data, available, unused);
 }
@@ -559,6 +770,9 @@ DecodedInstructionInfo X64InstructionDecoder::DecodeInstruction(
     std::size_t available
 ) const {
     DecodedInstructionInfo info{};
+    std::size_t fastLen = 0;
+    if (TryDecodeFast(data, available, info, fastLen))
+        return info;
     DecodeImpl<true>(data, available, info);
     return info;
 }
