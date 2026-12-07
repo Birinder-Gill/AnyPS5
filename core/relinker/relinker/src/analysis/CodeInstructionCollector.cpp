@@ -12,7 +12,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cstring>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -521,8 +520,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     };
     const auto addAddressTakenRoot = [&](std::uint64_t address, const std::uint8_t* code, const Codegen::DecodedInstructionInfo& info) {
         if (!info.HasRipRelativeDisp || code[info.OpcodeOffset] != 0x8d || !(info.RexPrefix & 8)) return;
-        std::int32_t displacement = 0;
-        std::memcpy(&displacement, code + info.RipRelativeDispOffset, sizeof(displacement));
+        const auto displacement = std::bit_cast<std::int32_t>(Io::ReadU32(bytes, fileOffset(address, info.Length) + info.RipRelativeDispOffset));
         auto target = address + info.Length + static_cast<std::int64_t>(displacement);
         if (info.AddressSize32) target = static_cast<std::uint32_t>(target);
         if (!sceFunctions.empty() || functions.empty() || !isCode(target) || inTable(target) || inFunction(target)) {
@@ -731,8 +729,11 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
         for (const auto address : functionEntries)
             if (inTable(address)) throw Domain::RelinkerException("Code analysis: function entry lies in a jump table", address);
-        for (const auto& [tableBegin, tableEnd] : tables)
-            rootBits.ClearRange(tableBegin, tableEnd);
+        for (auto table = tables.begin(); table != tables.end(); ++table) {
+            const auto next = std::next(table);
+            const auto tableEnd = next == tables.end() ? table->second : std::min(table->second, next->first);
+            rootBits.ClearRange(table->first, tableEnd);
+        }
     }
     if (rootBits.Empty()) throw Domain::RelinkerException("Code analysis: no code entry points");
     SegmentAddressSet instructionStarts(headers);
@@ -745,14 +746,16 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     report(1000);
     std::vector<Domain::ProgramHeader> executableOrigHeaders;
     for (const auto& header : headers) {
-        if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0) {
-            range(header.Offset, header.FileSize);
+        if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0)
             executableOrigHeaders.push_back(header);
-        }
     }
+    const bool disjointCode = std::adjacent_find(executableOrigHeaders.begin(), executableOrigHeaders.end(), [](const auto& left, const auto& right) {
+        return right.MappedAddress < left.MappedAddress || right.MappedAddress - left.MappedAddress < left.FileSize;
+    }) == executableOrigHeaders.end();
+    bool cacheCodeHeader = disjointCode;
     const Domain::ProgramHeader* cachedHeader = nullptr;
     const auto findCodeHeader = [&](std::uint64_t addr) -> const Domain::ProgramHeader* {
-        if (cachedHeader != nullptr && addr >= cachedHeader->MappedAddress && addr - cachedHeader->MappedAddress < cachedHeader->FileSize)
+        if (cacheCodeHeader && cachedHeader != nullptr && addr >= cachedHeader->MappedAddress && addr - cachedHeader->MappedAddress < cachedHeader->FileSize)
             return cachedHeader;
         for (const auto& header : executableOrigHeaders) {
             if (addr >= header.MappedAddress && addr - header.MappedAddress < header.FileSize) {
@@ -766,12 +769,17 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         const auto offset = fileOffset(begin, end - begin);
         const auto nextUnwind = unwindRanges.upper_bound(begin);
         const auto* funcHeader = findCodeHeader(begin);
-        const auto funcAvailableEnd = funcHeader ? funcHeader->MappedAddress + funcHeader->FileSize : begin;
+        auto availableEnd = begin;
+        const Domain::ProgramHeader* validatedHeader = nullptr;
         for (auto address = begin; address < end;) {
-            const auto availableEnd = address < funcAvailableEnd ? funcAvailableEnd : [&](std::uint64_t addr) {
-                const auto* h = findCodeHeader(addr);
-                return h ? h->MappedAddress + h->FileSize : addr;
-            }(address);
+            if (!disjointCode || address >= availableEnd) {
+                const auto* header = disjointCode && address == begin ? funcHeader : findCodeHeader(address);
+                if (header != nullptr && header != validatedHeader) {
+                    range(header->Offset, header->FileSize);
+                    validatedHeader = header;
+                }
+                availableEnd = header == nullptr ? address : header->MappedAddress + header->FileSize;
+            }
             if (availableEnd <= address)
                 throw Domain::RelinkerException("Code analysis: function is not file-backed", address);
             Codegen::DecodedInstructionInfo info;
@@ -968,6 +976,8 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
     } while (rootBits.Size() != previousRoots);
     report(8500);
+    cachedHeader = nullptr;
+    cacheCodeHeader = true;
     auto instructionList = instructionStarts.Sorted();
     const auto& instructions = instructionList;
     std::uint64_t checked = 0;
