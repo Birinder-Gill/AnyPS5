@@ -3,6 +3,7 @@
 #include "common/spscQueue.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -29,6 +30,13 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+struct Pm4ExecutionTestAccess {
+	template <typename Pause>
+	static uint32_t PollRewind(Pm4Execution& execution, const uint32_t& control, Pause&& pause) {
+		return execution.PollRewindOnce(control, pause);
+	}
+};
 
 struct BufferCacheTestAccess {
 	static void WaitReadbackQueueCopies(BufferCache& cache) { cache.WaitReadbackQueueCopies(); }
@@ -127,6 +135,28 @@ bool WaitUntil(Pred&& pred, int timeout_ms) {
 		std::this_thread::yield();
 	}
 	return pred();
+}
+
+void TestRewindPollingBudget() {
+	uint32_t control = 0;
+	unsigned pauses = 0;
+	Pm4Execution released;
+	const auto publish = [&] {
+		++pauses;
+		std::atomic_ref<uint32_t>(control).store(0x81000000u, std::memory_order_release);
+		return true;
+	};
+	Require(Pm4ExecutionTestAccess::PollRewind(released, control, publish) == 0x81000000u && pauses == 1,
+	        "release during rewind polling did not pass in the same attempt");
+
+	control = 0;
+	pauses = 0;
+	Pm4Execution blocked;
+	const auto expire = [&] { ++pauses; return false; };
+	Require(Pm4ExecutionTestAccess::PollRewind(blocked, control, expire) == 0 && pauses == 1,
+	        "invalid rewind did not stop when the poll budget expired");
+	Require(Pm4ExecutionTestAccess::PollRewind(blocked, control, expire) == 0 && pauses == 1,
+	        "blocked rewind retried its poll budget");
 }
 
 void TestProgressCounterAudit() {
@@ -619,6 +649,7 @@ extern "C" int RunKytyOrderedReadbackTest(bool bench) {
 	try {
 		if (!bench) {
 			TestProgressCounterAudit();
+			TestRewindPollingBudget();
 		}
 		Common::InitializeThreads();
 		Config::Initialize();
@@ -1087,84 +1118,59 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 	}
 
 void TestRewindPolling(RenderContext& renderer, uint64_t base_addr) {
-	auto&      gpu     = renderer.GetGpu();
-	const auto out_a   = base_addr + 0x18800u;
-	const auto out_b1  = base_addr + 0x19800u;
-	const auto out_b2  = base_addr + 0x19808u;
-	const auto out_q1  = base_addr + 0x1a000u;
+	auto&      gpu       = renderer.GetGpu();
+	auto&      scheduler = renderer.GetCommandScheduler();
+	const auto out_a     = base_addr + 0x1b000u;
+	const auto out_b     = out_a + sizeof(uint32_t);
+	const auto compute   = out_a + sizeof(uint64_t);
+	constexpr uint64_t ComputeValue = 0x13572460u;
 
-	std::vector<uint32_t> cmd_a {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u};
-	AppendWriteData32(cmd_a, out_a, 0xcafe1234u);
-	auto* words_a = reinterpret_cast<uint32_t*>(base_addr + 0x18000u);
-	std::memcpy(words_a, cmd_a.data(), cmd_a.size() * sizeof(uint32_t));
-	std::thread releaser_a([&] {
-		std::this_thread::sleep_for(std::chrono::microseconds(10));
-		std::atomic_ref<uint32_t>(words_a[1]).store(0x80000000u, std::memory_order_release);
-	});
-	ScopeExit join_a {[&] {
-		std::atomic_ref<uint32_t>(words_a[1]).store(0x80000000u, std::memory_order_release);
-		if (releaser_a.joinable()) releaser_a.join();
-	}};
-	gpu.Submit(std::span<const uint32_t>(words_a, cmd_a.size()));
-	releaser_a.join();
-	SettleLabels(renderer);
-	uint32_t val_a = 0;
-	std::memcpy(&val_a, reinterpret_cast<const void*>(out_a), sizeof(val_a));
-	Require(val_a == 0xcafe1234u, "short-released IT_REWIND write did not land");
+	std::vector<uint32_t> words {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u};
+	AppendWriteData32(words, out_a, 0xfeed0001u);
+	const size_t second_control = words.size() + 1u;
+	words.push_back(KYTY_PM4(2, Pm4::IT_REWIND, 0));
+	words.push_back(0u);
+	AppendWriteData32(words, out_b, 0xbeef5678u);
+	std::vector<uint32_t> compute_words;
+	AppendReleaseMem64(compute_words, compute, ComputeValue);
 
-	std::vector<uint32_t> cmd_b {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u};
-	AppendWriteData32(cmd_b, out_b1, 0xfeed0001u);
-	const size_t second_control_index = cmd_b.size() + 1u;
-	cmd_b.push_back(KYTY_PM4(2, Pm4::IT_REWIND, 0));
-	cmd_b.push_back(0u);
-	AppendWriteData32(cmd_b, out_b2, 0xbeef5678u);
-	auto* words_b = reinterpret_cast<uint32_t*>(base_addr + 0x19000u);
-	std::memcpy(words_b, cmd_b.data(), cmd_b.size() * sizeof(uint32_t));
-	std::thread releaser_b2;
-	ScopeExit release_b {[&] {
-		std::atomic_ref<uint32_t>(words_b[1]).store(0x80000000u, std::memory_order_release);
-		std::atomic_ref<uint32_t>(words_b[second_control_index]).store(0x80000000u, std::memory_order_release);
-		if (releaser_b2.joinable()) releaser_b2.join();
+	const auto release = [&](size_t index) {
+		std::atomic_ref<uint32_t>(words[index]).store(0x80000000u, std::memory_order_release);
+	};
+	const auto blocked = [&](size_t index) {
+		GuestGpu::BlockedWait waits[2];
+		const auto count = gpu.BlockedWaits(waits, std::size(waits));
+		return std::any_of(waits, waits + count, [&](const auto& wait) {
+			return wait.address == reinterpret_cast<uint64_t>(&words[index]);
+		});
+	};
+	ScopeExit cleanup {[&] {
+		release(1u);
+		release(second_control);
 		gpu.WaitForIdle();
 	}};
 
-	gpu.Submit(std::span<const uint32_t>(words_b, cmd_b.size()));
-	for (uint32_t step = 0; step < 3u; ++step) {
-		const auto slot = out_q1 + step * sizeof(uint32_t);
-		const auto expected = 0x13572460u + step;
-		std::vector<uint32_t> cmd_q1;
-		AppendWriteData32(cmd_q1, slot, expected);
-		gpu.SubmitCompute(0x20, cmd_q1);
-		const bool q1_done = WaitUntil([&] {
-			gpu.SendCommandSync([&] {
-				auto& scheduler = renderer.GetCommandScheduler();
-				scheduler.Wait(scheduler.CurrentTick());
-				scheduler.DrainPriorityOperations();
-			});
-			uint32_t val_q1 = 0;
-			std::memcpy(&val_q1, reinterpret_cast<const void*>(slot), sizeof(val_q1));
-			return val_q1 == expected;
-		}, 5000);
-		Require(q1_done, "compute queue stalled across blocked IT_REWIND retries");
-	}
+	gpu.Submit(words);
+	Require(WaitUntil([&] { return blocked(1u); }, 5000), "first invalid REWIND did not suspend");
+	const auto tick_before = scheduler.CurrentTick();
+	gpu.SubmitCompute(0x20, compute_words);
+	Require(WaitUntil([&] {
+		if (scheduler.CurrentTick() == tick_before ||
+		    scheduler.HasPendingGuestOperations(compute, sizeof(ComputeValue))) return false;
+		uint64_t value = 0;
+		std::memcpy(&value, reinterpret_cast<const void*>(compute), sizeof(value));
+		return value == ComputeValue;
+	}, 5000), "another queue did not publish its label while REWIND was blocked");
 
-	std::atomic_ref<uint32_t>(words_b[1]).store(0x80000000u, std::memory_order_release);
-	const bool first_done = WaitUntil([&] {
-		uint32_t val_b1 = 0;
-		std::memcpy(&val_b1, reinterpret_cast<const void*>(out_b1), sizeof(val_b1));
-		return val_b1 == 0xfeed0001u;
-	}, 5000);
-	Require(first_done, "first IT_REWIND trailing write did not complete after release");
-
-	releaser_b2 = std::thread([&] {
-		std::this_thread::sleep_for(std::chrono::microseconds(10));
-		std::atomic_ref<uint32_t>(words_b[second_control_index]).store(0x80000000u, std::memory_order_release);
-	});
+	release(1u);
+	Require(WaitUntil([&] { return blocked(second_control); }, 5000), "second invalid REWIND did not suspend");
+	release(second_control);
 	SettleLabels(renderer);
-	releaser_b2.join();
-	uint32_t val_b2 = 0;
-	std::memcpy(&val_b2, reinterpret_cast<const void*>(out_b2), sizeof(val_b2));
-	Require(val_b2 == 0xbeef5678u, "second IT_REWIND in submission did not complete after release");
+	uint32_t first = 0;
+	uint32_t second = 0;
+	std::memcpy(&first, reinterpret_cast<const void*>(out_a), sizeof(first));
+	std::memcpy(&second, reinterpret_cast<const void*>(out_b), sizeof(second));
+	Require(first == 0xfeed0001u && second == 0xbeef5678u, "writes after the REWIND packets did not finish");
 }
 
 }

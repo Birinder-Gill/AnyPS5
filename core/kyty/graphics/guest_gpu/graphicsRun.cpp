@@ -1482,14 +1482,15 @@ void CommandProcessor::RunGarbageCollector() {
 #if defined(ANYPS5_KYTY)
 void CommandProcessor::WaitForRewind(bool valid, const uint32_t* control) {
 	if (!valid && control != nullptr && g_current_execution != nullptr && !g_current_execution->m_rewind_polled) {
-		g_current_execution->m_rewind_polled = true;
-		Common::SpinWait spin(std::chrono::microseconds(20));
-		do {
-			if ((std::atomic_ref<const uint32_t>(*control).load(std::memory_order_acquire) & 0x80000000u) != 0u) {
-				valid = true;
-				break;
-			}
-		} while (spin.Spin());
+		const auto address = reinterpret_cast<uint64_t>(control);
+		if ((m_pipeline == nullptr || m_pipeline->FindPendingWrite(address, sizeof(*control)) == nullptr) &&
+		    !GetScheduler().HasPendingGuestOperations(address, sizeof(*control)) &&
+		    !LibKernel::Memory::MayHaveGpuBytesAhead(address, sizeof(*control))) {
+			Common::SpinWait spin(std::chrono::microseconds(20));
+			const auto value = g_current_execution->PollRewindOnce(*control, [&] { return spin.Spin(); });
+			EXIT_NOT_IMPLEMENTED((value & ~0x81000000u) != 0);
+			valid = (value & 0x80000000u) != 0u;
+		}
 	}
 	if (!valid) {
 		if (g_gpu_state != nullptr) {
