@@ -234,47 +234,16 @@ int FindMonth(const char* monthString) {
     }
 }
 
-bool ParseLong(const char* string, char** stopPosition, std::int64_t* result) {
-    const char* cursor = string;
-    while (IsSpace(*cursor)) ++cursor;
-    bool negative = false;
-    if (*cursor == '+' || *cursor == '-') {
-        negative = *cursor == '-';
-        ++cursor;
-    }
-    if (!IsDigit(*cursor)) {
-        *stopPosition = const_cast<char*>(string);
-        *result = 0;
-        return false;
-    }
-    const std::uint64_t limit = negative
-        ? static_cast<std::uint64_t>(LongMax) + 1u
-        : static_cast<std::uint64_t>(LongMax);
-    std::uint64_t accumulator = 0;
-    bool overflow = false;
-    while (IsDigit(*cursor)) {
-        const auto digit = static_cast<std::uint64_t>(*cursor - '0');
-        if (accumulator > (limit - digit) / 10u) overflow = true;
-        else accumulator = accumulator * 10u + digit;
-        ++cursor;
-    }
-    *stopPosition = const_cast<char*>(cursor);
-    if (overflow) {
-        *result = negative ? LongMin : LongMax;
-        return false;
-    }
-    *result = negative
-        ? (accumulator == limit ? LongMin : -static_cast<std::int64_t>(accumulator))
-        : static_cast<std::int64_t>(accumulator);
-    return !(*result == LongMin || *result == LongMax);
-}
-
 bool ParseInt(const char* string, char** stopPosition, int* result) {
-    std::int64_t value = 0;
-    ParseLong(string, stopPosition, &value);
+    const std::int64_t value = strtol_nid_postfix(string, stopPosition, 10);
     if (string == *stopPosition || value <= IntMin || value >= IntMax) return false;
     *result = static_cast<int>(value);
     return true;
+}
+
+bool ParseLong(const char* string, char** stopPosition, std::int64_t* result) {
+    *result = strtol_nid_postfix(string, stopPosition, 10);
+    return !(string == *stopPosition || *result == LongMin || *result == LongMax);
 }
 
 void RequireArguments(const char* dateString, const bool* isLocalTime, const char* function) {
