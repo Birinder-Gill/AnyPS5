@@ -25,6 +25,7 @@ constexpr std::string_view Names[] = {
     "KYTY_AB",
     "KYTY_AB_SETTLE",
     "KYTY_AB_START",
+    "KYTY_ADMISSION_AWAITED_WAIT_MS",
     "KYTY_ADMISSION_JOB_CAP_MB",
     "KYTY_ADMISSION_RESERVE_MB",
     "KYTY_ASYNC_PIPELINES",

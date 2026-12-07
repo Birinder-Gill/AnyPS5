@@ -51,6 +51,7 @@ public:
 	static constexpr double   LearnDecay        = 0.95;
 	static constexpr double   SpareCpus         = 1.0;
 	static constexpr auto     LoneWait          = std::chrono::seconds(30);
+	static constexpr auto     BlockedLoneWait   = std::chrono::milliseconds(1000);
 	static constexpr auto     StarveWait        = std::chrono::seconds(60);
 	static constexpr auto     ReservationLife   = std::chrono::seconds(2);
 	static constexpr uint32_t PlayingDriverJobs  = 4;
@@ -227,6 +228,18 @@ public:
 		return count * MiB;
 	}
 
+	[[nodiscard]] static Clock::duration BlockedLoneWaitLimit() {
+		static const Clock::duration setting = [] {
+			const char* value = std::getenv("KYTY_ADMISSION_AWAITED_WAIT_MS");
+			if (value == nullptr || *value == '\0') return Clock::duration {BlockedLoneWait};
+			char*      end    = nullptr;
+			const auto parsed = std::strtoull(value, &end, 10);
+			if (*end != '\0') return Clock::duration {BlockedLoneWait};
+			return Clock::duration {std::chrono::milliseconds(std::min<uint64_t>(parsed, 30'000u))};
+		}();
+		return setting;
+	}
+
 	[[nodiscard]] static uint32_t PlayingDriverJobsLimit() {
 		static const uint32_t setting = [] {
 			const char* value = std::getenv("KYTY_PLAYING_DRIVER_JOBS");
@@ -387,7 +400,8 @@ private:
 		}
 		const bool foreground = cls != Class::Background;
 		const auto estimate   = Estimate(words, driver);
-		m_refusal             = Decide(now, estimate, caller, waiting_since, foreground, awaited);
+		const bool blocked    = awaited || cls == Class::Promoted;
+		m_refusal             = Decide(now, estimate, caller, waiting_since, foreground, awaited, blocked);
 		if (m_refusal == Refusal::None && !runtime && driver && m_playing) {
 			m_refusal = DecideDriver(now, words, caller, waiting_since, cls);
 		}
@@ -408,7 +422,7 @@ private:
 	}
 
 	Refusal Decide(Clock::time_point now, uint64_t estimate, std::thread::id caller, Clock::time_point waiting_since,
-	               bool foreground, bool awaited) {
+	               bool foreground, bool awaited, bool blocked) {
 		if (m_closed) return Refusal::Closed;
 		const auto running = foreground ? m_foreground_jobs : static_cast<uint32_t>(m_jobs.size());
 		if (!foreground && m_foreground_waiting != 0) return Refusal::Limit;
@@ -422,8 +436,9 @@ private:
 		const auto waited = now - waiting_since;
 		const bool capped = estimate >= MaxDriverBytes() && m_sample.available >= LoneMargin;
 		const auto margin = awaited && m_playing ? AwaitedMargin : LoneMargin;
+		const auto lone   = blocked ? BlockedLoneWaitLimit() : Clock::duration {LoneWait};
 		if (m_jobs.empty() && !other_reserved && (estimate + margin <= m_sample.available ||
-		                                       (waited >= LoneWait && (estimate <= m_sample.available || capped || foreground)))) {
+		                                       (waited >= lone && (estimate <= m_sample.available || capped || foreground)))) {
 			return Refusal::None;
 		}
 		if (waited >= StarveWait && (!m_reservation || m_reservation->caller == caller)) {
