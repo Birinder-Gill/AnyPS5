@@ -95,6 +95,7 @@ public:
 		m_stale       = StaleRead::None;
 		m_gpu_written = false;
 		m_around      = false;
+		(void)NextCheckedGen();
 #if defined(ANYPS5_KYTY)
 		m_deferred_words     = 0;
 		m_deferred_gpu_words = 0;
@@ -124,8 +125,17 @@ public:
 	                            std::span<const ShaderRecompiler::IR::ResourcePlan* const> plans,
 	                            std::span<std::vector<DeferredHeapRequest>>                heap_requests = {}) const;
 #if defined(ANYPS5_KYTY)
-	void RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources, bool gpu_copies = false,
-	                      const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr) const;
+	void RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot>                resources,
+	                      bool                                                             gpu_copies = false,
+	                      std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const> programs   = {}) const;
+	void RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources, bool gpu_copies,
+	                      const ShaderRecompiler::IR::CompiledShaderInfo* program) const {
+		const std::array<const ShaderRecompiler::IR::CompiledShaderInfo*, 1> single {program};
+		RefreshFlatLoads(
+		    resources, gpu_copies,
+		    program != nullptr ? std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const>(single)
+		                       : std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const> {});
+	}
 	void                   NoteDeferredLoads(std::span<uint64_t> addresses);
 	[[nodiscard]] uint32_t DeferredWords() const { return m_deferred_words; }
 	[[nodiscard]] uint32_t DeferredGpuWords() const { return m_deferred_gpu_words; }
@@ -142,6 +152,62 @@ public:
 	[[nodiscard]] bool     CollectChanges(std::vector<std::pair<uint32_t, uint32_t>>& changed) const;
 	[[nodiscard]] bool     FirstMismatch(uint32_t& index, uint64_t& address, uint32_t& size, uint32_t& old_value,
 	                                     uint32_t& new_value) const;
+	struct Checkpoint {
+		size_t                                    entries     = 0;
+		size_t                                    bytes       = 0;
+		size_t                                    flat_loads  = 0;
+		size_t                                    words       = 0;
+		size_t                                    refresh     = 0;
+		uint32_t                                  stage       = 0;
+		const ShaderRecompiler::IR::ResourcePlan* plan        = nullptr;
+		bool                                      failed      = false;
+		AheadRefusal                              refusal     = AheadRefusal::None;
+		StaleRead                                 stale       = StaleRead::None;
+		bool                                      gpu_written = false;
+		bool                                      around      = false;
+#if defined(ANYPS5_KYTY)
+		uint32_t                                  deferred_words     = 0;
+		uint32_t                                  deferred_gpu_words = 0;
+#endif
+	};
+	[[nodiscard]] Checkpoint SaveCheckpoint() const {
+		return {
+		    .entries     = m_entries.size(),
+		    .bytes       = m_bytes.size(),
+		    .flat_loads  = m_flat_loads.size(),
+		    .words       = m_words.size(),
+		    .refresh     = m_refresh.size(),
+		    .stage       = m_stage,
+		    .plan        = m_plan,
+		    .failed      = m_failed,
+		    .refusal     = m_refusal,
+		    .stale       = m_stale,
+		    .gpu_written = m_gpu_written,
+		    .around      = m_around,
+#if defined(ANYPS5_KYTY)
+		    .deferred_words     = m_deferred_words,
+		    .deferred_gpu_words = m_deferred_gpu_words,
+#endif
+		};
+	}
+	void RestoreCheckpoint(const Checkpoint& checkpoint) {
+		m_entries.resize(checkpoint.entries);
+		m_bytes.resize(checkpoint.bytes);
+		m_flat_loads.resize(checkpoint.flat_loads);
+		m_words.resize(checkpoint.words);
+		m_refresh.resize(checkpoint.refresh);
+		m_stage       = checkpoint.stage;
+		m_plan        = checkpoint.plan;
+		m_failed      = checkpoint.failed;
+		m_refusal     = checkpoint.refusal;
+		m_stale       = checkpoint.stale;
+		m_gpu_written = checkpoint.gpu_written;
+		m_around      = checkpoint.around;
+#if defined(ANYPS5_KYTY)
+		m_deferred_words     = checkpoint.deferred_words;
+		m_deferred_gpu_words = checkpoint.deferred_gpu_words;
+#endif
+	}
 
 private:
 	static constexpr uint64_t StrictCheckBytes = 64;
@@ -184,12 +250,25 @@ private:
 	std::vector<FlatLoad> m_flat_loads;
 	std::vector<Word>     m_words;
 	mutable std::vector<uint32_t> m_refresh;
+	static constexpr size_t CheckedPageSlots = 32;
+	[[nodiscard]] static size_t CheckedPageSlot(uint64_t page_index) noexcept {
+		return static_cast<size_t>((page_index * 0x9e3779b97f4a7c15ull) >> 59u) & (CheckedPageSlots - 1u);
+	}
 	struct CheckedPage {
 		uint64_t       page    = UINT64_MAX;
-		bool           owned   = false;
 		const uint8_t* backing = nullptr;
+		uint32_t       gen     = 0;
+		bool           owned   = false;
 	};
-	mutable std::array<CheckedPage, 8> m_checked {};
+	uint32_t NextCheckedGen() const noexcept {
+		if (++m_checked_gen == 0) {
+			m_checked.fill({});
+			m_checked_gen = 1;
+		}
+		return m_checked_gen;
+	}
+	mutable std::array<CheckedPage, CheckedPageSlots> m_checked {};
+	mutable uint32_t                                  m_checked_gen = 0;
 	uint32_t              m_stage       = 0;
 	const ShaderRecompiler::IR::ResourcePlan* m_plan = nullptr;
 	bool                  m_failed      = false;
@@ -222,6 +301,9 @@ struct ProgramResolution {
 	std::array<ShaderRecompiler::IR::ResourceSpecialization, MaxStages> specializations;
 	std::array<const ShaderRecompiler::IR::ResourcePlan*, MaxStages>    plans {};
 	std::array<std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan>, MaxStages> held_plans {};
+#if defined(ANYPS5_KYTY)
+	std::array<const ShaderRecompiler::IR::CompiledShaderInfo*, MaxStages> stage_infos {};
+#endif
 	GuestReadLog                                                        reads;
 	std::array<std::vector<DeferredHeapRequest>, MaxStages>             heap_requests;
 	uint32_t                                                            stages = 0;
@@ -233,6 +315,9 @@ struct ProgramResolution {
 		for (auto& requests: heap_requests) requests.clear();
 		for (auto& plan: held_plans) plan.reset();
 		plans.fill(nullptr);
+#if defined(ANYPS5_KYTY)
+		stage_infos.fill(nullptr);
+#endif
 		stages          = 0;
 		refreshed_words = false;
 	}
@@ -246,7 +331,12 @@ struct ProgramResolution {
 		refreshed_words = reads.HasDescriptorRefresh();
 		reads.RefreshDescriptorWords(std::span(resources).first(stages), std::span(plans).first(stages),
 		                             std::span(heap_requests).first(stages));
-		reads.RefreshFlatLoads(std::span(resources).first(stages), gpu_flat_loads, program);
+		if (program != nullptr) {
+			reads.RefreshFlatLoads(std::span(resources).first(stages), gpu_flat_loads, program);
+		} else {
+			reads.RefreshFlatLoads(std::span(resources).first(stages), gpu_flat_loads,
+			                       std::span<const ShaderRecompiler::IR::CompiledShaderInfo* const>(stage_infos).first(stages));
+		}
 		return true;
 	}
 #else
@@ -729,6 +819,8 @@ private:
 		std::deque<ShaderModule, MemoryTelemetry::PipelineAllocator<ShaderModule>>                     modules;
 		bool                                         skip_dispatch = false;
 		bool                                         serve_runtime_samplers = false;
+		bool                                         prefer_runtime_samplers = false;
+		bool                                         prefer_runtime_buffers  = false;
 		Common::SkipLog::Cause                               skip_cause = Common::SkipLog::Cause::Unknown;
 		bool                                         submit_ahead = false;
 		std::array<size_t, 2>                        last_module {SIZE_MAX, SIZE_MAX};

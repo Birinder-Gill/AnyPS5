@@ -297,6 +297,20 @@ const uint8_t* FindAroundBackingPage(uint64_t vaddr) {
 	return static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
 }
 
+AroundBackingPage QueryAroundBackingPage(uint64_t vaddr) {
+	constexpr uint64_t PageSize = 4096;
+	const auto page = vaddr & ~(PageSize - 1);
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize)) return {};
+	auto& buffers = GetGpuResources().GetBufferCache();
+	if (!buffers.MayBeGpuModified(page, PageSize) || !buffers.IsRegionGpuModified(page, PageSize)) {
+		return {};
+	}
+	if (!Graphics::GuestGpu::IsGpuThread() || GetGpuResources().GetTextureCache().IsRegionGpuModified(page, PageSize)) {
+		return {.gpu_owned = true, .backing = nullptr};
+	}
+	return {.gpu_owned = true, .backing = static_cast<const uint8_t*>(FindBackingPointer(page, PageSize))};
+}
+
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing) {
 	auto& buffers = GetGpuResources().GetBufferCache();
 	if (buffers.HasGpuDirtyBytes(vaddr, size)) return buffers.TryReadMirroredGpuWrites(vaddr, data, size);

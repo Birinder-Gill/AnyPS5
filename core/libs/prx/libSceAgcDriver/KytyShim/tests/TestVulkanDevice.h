@@ -191,7 +191,9 @@ private:
 		    .timelineSemaphore = VK_TRUE,
 		    .bufferDeviceAddress = VK_TRUE};
 		vk::PhysicalDeviceVulkan11Features features11 {
-		    .pNext = &features12, .storageBuffer16BitAccess = require_tiling};
+		    .pNext = &features12,
+		    .storageBuffer16BitAccess = require_tiling,
+		    .shaderDrawParameters = supported11.shaderDrawParameters};
 		const vk::PhysicalDeviceVulkan13Features features13 {
 		    .pNext = &features11,
 		    .pipelineCreationCacheControl = driverCacheProbe ? supported13.pipelineCreationCacheControl : VK_FALSE,
@@ -200,6 +202,7 @@ private:
 		    .sampleRateShading = VK_TRUE,
 		    .textureCompressionBC = supported.features.textureCompressionBC,
 		    .shaderStorageImageMultisample = supported.features.shaderStorageImageMultisample,
+		    .shaderClipDistance = supported.features.shaderClipDistance,
 		    .shaderInt64 = VK_TRUE};
 		core_features.sparseBinding         = sparse ? VK_TRUE : VK_FALSE;
 		core_features.shaderSampledImageArrayDynamicIndexing = supported.features.shaderSampledImageArrayDynamicIndexing;

@@ -695,6 +695,10 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_generic_graphics_unlock PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_ASYNC_PIPELINES=1;KYTY_STARTUP_WAIT_SECONDS=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_generic_graphics_unlock: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_runtime_descriptor_routing COMMAND kyty_shim_async_pipeline_waits_tests runtime-routing)
+    set_tests_properties(kyty_shim_runtime_descriptor_routing PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_ASYNC_PIPELINES=1;KYTY_STARTUP_WAIT_SECONDS=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_runtime_descriptor_routing: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFile.cpp)
     add_test_executable(kyty_shim_driver_cache_file_tests ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFileMain.cpp)
     configure_host_test_executable(kyty_shim_driver_cache_file_tests)
@@ -1124,6 +1128,37 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_gpl_generated_module_lifetime_draw COMMAND kyty_shim_gpl_generated_module_lifetime_tests)
     set_tests_properties(kyty_shim_gpl_generated_module_lifetime_draw PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_gpl_generated_module_lifetime_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/GraphicsPipelineBinaries.cpp)
+    if(WIN32)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/GraphicsPipelineBinaries.cpp
+                TARGET_DIRECTORY libSceAgcDriver PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include"
+                COMPILE_OPTIONS "-fno-extern-tls-init")
+    else()
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/GraphicsPipelineBinaries.cpp
+                TARGET_DIRECTORY libSceAgcDriver PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include")
+    endif()
+    add_test_executable(kyty_shim_graphics_pipeline_binaries_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/GraphicsPipelineBinariesMain.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+    target_include_directories(kyty_shim_graphics_pipeline_binaries_tests PRIVATE
+            ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+    configure_host_test_executable(kyty_shim_graphics_pipeline_binaries_tests)
+    if(MINGW)
+        target_link_libraries(kyty_shim_graphics_pipeline_binaries_tests PRIVATE stdc++ gcc_eh)
+    endif()
+    target_link_libraries(kyty_shim_graphics_pipeline_binaries_tests PRIVATE libSceAgcDriver libkernel libc libzstd_static)
+    add_dependencies(kyty_shim_graphics_pipeline_binaries_tests agc_frame_replay)
+    add_test(NAME kyty_shim_graphics_pipeline_binaries
+            COMMAND kyty_shim_graphics_pipeline_binaries_tests $<TARGET_FILE:agc_frame_replay>)
+    set_tests_properties(kyty_shim_graphics_pipeline_binaries PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_graphics_pipeline_binaries: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    if(WIN32)
+        set_property(TEST kyty_shim_graphics_pipeline_binaries APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+    endif()
 
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/GplMultisampleFragment.cpp)
     if(WIN32)
