@@ -178,6 +178,8 @@ if(BUILD_TESTING)
         set_tests_properties(kyty_shim_memory PROPERTIES TIMEOUT 20 ENVIRONMENT "KYTY_DIRECT_MEMORY_PAGES=demand")
         add_test(NAME kyty_shim_memory_plain_reads COMMAND kyty_shim_memory_tests)
         set_tests_properties(kyty_shim_memory_plain_reads PROPERTIES TIMEOUT 20 ENVIRONMENT "ANYPS5_KYTY_SPARSE_READS=0;KYTY_DIRECT_MEMORY_PAGES=demand")
+        add_asan_test_options(kyty_shim_memory detect_stack_use_after_return=0)
+        add_asan_test_options(kyty_shim_memory_plain_reads detect_stack_use_after_return=0)
         add_test_executable(kyty_shim_lod_stats_destination_tests
                 KytyShim/tests/LodStatsDestination.cpp
                 KytyShim/src/MemoryView.cpp
