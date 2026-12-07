@@ -3,13 +3,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
@@ -37,14 +38,39 @@ class FoldWorklist {
 public:
 	struct Location {
 		Block::iterator instruction;
-		bool queued = false;
+		bool            queued = false;
 	};
 
-	FoldWorklist() = default;
+	struct Scratch {
+		std::vector<Location>                    locations;
+		std::vector<uint32_t>                    pending;
+		std::vector<Inst*>                       phis;
+		std::vector<Inst*>                       affected;
+		std::vector<std::pair<uint32_t, Inst*>>  bitcasts;
+		std::vector<std::pair<const Inst*, Inst*>> external_bitcasts;
+		std::vector<const Inst*>                 mask_visited;
+		std::array<std::vector<std::pair<const Inst*, Value>>, 2> mask_values;
+		std::vector<std::pair<const Block*, const Block*>> reachable_slots;
+		std::vector<const Block*>                pending_blocks;
+		uint32_t                                 bitcast_generation = 0;
+	};
+
+	explicit FoldWorklist(Scratch& scratch_in)
+	    : scratch(scratch_in), locations(scratch_in.locations), pending(scratch_in.pending),
+	      phis(scratch_in.phis), affected(scratch_in.affected) {
+		locations.clear();
+		pending.clear();
+		phis.clear();
+		affected.clear();
+	}
 	~FoldWorklist() {
 		for (const auto& location: locations) {
 			location.instruction->SetDefinition(0, 0u);
 		}
+		locations.clear();
+		pending.clear();
+		phis.clear();
+		affected.clear();
 	}
 	FoldWorklist(const FoldWorklist&)            = delete;
 	FoldWorklist& operator=(const FoldWorklist&) = delete;
@@ -52,6 +78,17 @@ public:
 	void Reserve(size_t count) {
 		locations.reserve(count);
 		pending.reserve(count);
+	}
+
+	void RegisterInitial(Block::iterator instruction) {
+		auto&          inst  = *instruction;
+		const uint32_t index = static_cast<uint32_t>(locations.size());
+		locations.push_back({instruction, true});
+		inst.SetDefinition(0, index + 1u);
+		if (inst.GetOpcode() == ValueOpcode::Phi) {
+			phis.push_back(&inst);
+		}
+		pending.push_back(index);
 	}
 
 	void Register(Block::iterator instruction) {
@@ -83,34 +120,41 @@ public:
 	}
 
 	void FlushUsers() {
-		for (size_t i = 0; i < affected.size(); ++i) {
-			auto*      inst = affected[i];
+		const size_t first_new = pending.size();
+		for (auto* inst: affected) {
 			const auto slot = inst->Definition(0);
-			if (slot == 0u || locations[slot - 1u].queued) continue;
-			Queue(slot - 1u);
-			for (const auto& use: inst->Uses()) {
-				const auto user_slot = use.user->Definition(0);
-				if (user_slot != 0u && !locations[user_slot - 1u].queued) {
-					affected.push_back(use.user);
-				}
+			if (slot != 0u && !locations[slot - 1u].queued) {
+				locations[slot - 1u].queued = true;
+				pending.push_back(slot - 1u);
 			}
 		}
 		affected.clear();
+		for (size_t i = first_new; i < pending.size(); ++i) {
+			const auto* inst = &*locations[pending[i]].instruction;
+			for (const auto& use: inst->Uses()) {
+				const auto user_slot = use.user->Definition(0);
+				if (user_slot != 0u && !locations[user_slot - 1u].queued) {
+					locations[user_slot - 1u].queued = true;
+					pending.push_back(user_slot - 1u);
+				}
+			}
+		}
 	}
 
 	Block::iterator Prepend(Block& block, Block::iterator before, ValueOpcode opcode,
-	                         std::initializer_list<Value> args = {}) {
+	                        std::initializer_list<Value> args = {}) {
 		const auto result = block.PrependNewInst(before, opcode, args);
 		Register(result);
 		return result;
 	}
 
-	std::vector<Location> locations;
-	std::vector<uint32_t> pending;
-	std::vector<Inst*>    phis;
+	Scratch&               scratch;
+	std::vector<Location>& locations;
+	std::vector<uint32_t>& pending;
+	std::vector<Inst*>&    phis;
 
 private:
-	std::vector<Inst*> affected;
+	std::vector<Inst*>& affected;
 };
 
 void Replace(Inst& inst, Value value) {
@@ -119,6 +163,53 @@ void Replace(Inst& inst, Value value) {
 	}
 	inst.ReplaceUsesWith(value.Resolve());
 }
+
+class ConstPropScratchPool {
+public:
+	static constexpr size_t Capacity = 64;
+
+	struct Guard {
+		FoldWorklist::Scratch* ptr = nullptr;
+
+		explicit Guard(ConstPropScratchPool& p): pool(p) {
+			for (auto& slot: pool.slots) {
+				if (auto* taken = slot.exchange(nullptr, std::memory_order_acquire)) {
+					ptr = taken;
+					return;
+				}
+			}
+			ptr = new FoldWorklist::Scratch();
+		}
+		~Guard() {
+			if (ptr == nullptr) return;
+			for (auto& slot: pool.slots) {
+				FoldWorklist::Scratch* expected = nullptr;
+				if (slot.compare_exchange_strong(expected, ptr, std::memory_order_release,
+				                                 std::memory_order_relaxed)) {
+					return;
+				}
+			}
+			delete ptr;
+		}
+		Guard(const Guard&)            = delete;
+		Guard& operator=(const Guard&) = delete;
+
+		ConstPropScratchPool& pool;
+	};
+
+	~ConstPropScratchPool() {
+		for (auto& slot: slots) {
+			delete slot.exchange(nullptr, std::memory_order_relaxed);
+		}
+	}
+
+	Guard Acquire() { return Guard(*this); }
+
+private:
+	std::array<std::atomic<FoldWorklist::Scratch*>, Capacity> slots {};
+};
+
+ConstPropScratchPool g_constprop_pool;
 
 template <typename T>
 bool ReadImmediate(Value value, T& result) {
@@ -335,14 +426,54 @@ Value IncomingPhiValue(const Inst& phi, size_t arg) {
 	}
 }
 
+struct ReachableBlockMap {
+	std::vector<std::pair<const Block*, const Block*>>& slots;
+	size_t                                              mask = 0;
+
+	static size_t HashPtr(const Block* ptr) {
+		const uintptr_t x = reinterpret_cast<uintptr_t>(ptr);
+		return static_cast<size_t>((x >> 4u) ^ (x >> 17u));
+	}
+
+	ReachableBlockMap(std::vector<std::pair<const Block*, const Block*>>& backing, size_t block_count)
+	    : slots(backing) {
+		size_t cap = 16;
+		while (cap < block_count * 2u) cap *= 2u;
+		slots.assign(cap, {nullptr, nullptr});
+		mask = cap - 1u;
+	}
+
+	std::pair<std::pair<const Block*, const Block*>*, bool> TryEmplace(const Block* key) {
+		size_t pos = HashPtr(key) & mask;
+		while (slots[pos].first != nullptr) {
+			if (slots[pos].first == key) return {&slots[pos], false};
+			pos = (pos + 1u) & mask;
+		}
+		slots[pos] = {key, nullptr};
+		return {&slots[pos], true};
+	}
+
+	std::pair<const Block*, const Block*>* Find(const Block* key) {
+		if (key == nullptr) return nullptr;
+		size_t pos = HashPtr(key) & mask;
+		while (slots[pos].first != nullptr) {
+			if (slots[pos].first == key) return &slots[pos];
+			pos = (pos + 1u) & mask;
+		}
+		return nullptr;
+	}
+};
+
 bool FoldReachablePhis(const BlockList& blocks, FoldWorklist& worklist) {
 	if (worklist.phis.empty()) return false;
-	std::unordered_map<const Block*, const Block*> reachable;
-	std::vector<const Block*> pending_blocks {blocks.front()};
+	ReachableBlockMap reachable(worklist.scratch.reachable_slots, blocks.size());
+	auto&             pending_blocks = worklist.scratch.pending_blocks;
+	pending_blocks.clear();
+	pending_blocks.push_back(blocks.front());
 	while (!pending_blocks.empty()) {
 		const auto* block = pending_blocks.back();
 		pending_blocks.pop_back();
-		const auto [entry, inserted] = reachable.try_emplace(block, nullptr);
+		const auto [entry, inserted] = reachable.TryEmplace(block);
 		if (!inserted) continue;
 		const auto& term = block->terminator;
 		const auto condition = block->condition.Resolve();
@@ -357,12 +488,13 @@ bool FoldReachablePhis(const BlockList& blocks, FoldWorklist& worklist) {
 		}
 	}
 
-	std::unordered_map<Inst*, PhiConstant> constants;
-	std::vector<Inst*> phis;
+	std::vector<uint32_t>                const_idx(worklist.locations.size(), UINT32_MAX);
+	std::vector<PhiConstant>             constants;
+	std::vector<Inst*>                   phis;
 	std::vector<std::pair<Inst*, Inst*>> dependencies;
 	const auto enabled = [&](const Inst& phi, size_t arg) {
-		const auto edge = reachable.find(phi.PhiBlock(arg));
-		return edge != reachable.end() && (edge->second == nullptr || edge->second == phi.Parent());
+		const auto* edge = reachable.Find(phi.PhiBlock(arg));
+		return edge != nullptr && (edge->second == nullptr || edge->second == phi.Parent());
 	};
 	bool changed = false;
 	const auto fold = [&](Inst& phi, Value value) {
@@ -370,7 +502,7 @@ bool FoldReachablePhis(const BlockList& blocks, FoldWorklist& worklist) {
 		changed = true;
 	};
 	for (auto* phi: worklist.phis) {
-		if (phi->GetOpcode() != ValueOpcode::Phi || !reachable.contains(phi->Parent())) continue;
+		if (phi->GetOpcode() != ValueOpcode::Phi || reachable.Find(phi->Parent()) == nullptr) continue;
 		PhiConstant state;
 		const auto first_dependency = dependencies.size();
 		for (size_t arg = 0; arg < phi->NumArgs() && !state.varying; ++arg) {
@@ -386,24 +518,30 @@ bool FoldReachablePhis(const BlockList& blocks, FoldWorklist& worklist) {
 		if (state.varying) {
 			dependencies.resize(first_dependency);
 		} else if (dependencies.size() != first_dependency) {
-			constants.try_emplace(phi, std::move(state));
-			phis.push_back(phi);
+			const uint32_t slot = phi->Definition(0);
+			if (slot != 0u && slot <= const_idx.size() && const_idx[slot - 1u] == UINT32_MAX) {
+				const_idx[slot - 1u] = static_cast<uint32_t>(constants.size());
+				constants.push_back(std::move(state));
+				phis.push_back(phi);
+			}
 		} else if (!state.value.IsEmpty()) {
 			fold(*phi, state.value);
 		}
 	}
 	for (const auto& [from, to]: dependencies) {
-		auto& state = constants.at(to);
-		const auto source = Value(from).Resolve();
-		if (const auto entry = constants.find(source.TryInstruction()); entry != constants.end()) {
-			entry->second.users.push_back(&state);
+		auto&      state       = constants[const_idx[to->Definition(0) - 1u]];
+		const auto source      = Value(from).Resolve();
+		auto*      source_inst = source.TryInstruction();
+		const auto source_slot = source_inst != nullptr ? source_inst->Definition(0) : 0u;
+		if (source_slot != 0u && source_slot <= const_idx.size() && const_idx[source_slot - 1u] != UINT32_MAX) {
+			constants[const_idx[source_slot - 1u]].users.push_back(&state);
 		} else {
 			state.Merge(source, !source.IsImmediate() || source.IsEmpty());
 		}
 	}
 	std::vector<PhiConstant*> pending;
 	for (auto* phi: phis) {
-		auto& state = constants.at(phi);
+		auto& state = constants[const_idx[phi->Definition(0) - 1u]];
 		if (state.varying || !state.value.IsEmpty()) pending.push_back(&state);
 	}
 	const auto propagate = [&] {
@@ -417,13 +555,13 @@ bool FoldReachablePhis(const BlockList& blocks, FoldWorklist& worklist) {
 	};
 	propagate();
 	for (auto* phi: phis) {
-		auto& state = constants.at(phi);
+		auto& state = constants[const_idx[phi->Definition(0) - 1u]];
 		if (state.value.IsEmpty() && state.Merge({}, true)) pending.push_back(&state);
 	}
 	propagate();
 
 	for (auto* phi: phis) {
-		const auto& state = constants.at(phi);
+		const auto& state = constants[const_idx[phi->Definition(0) - 1u]];
 		if (state.varying) continue;
 		fold(*phi, state.value);
 	}
@@ -1086,7 +1224,12 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 
 class LaneMaskProjection {
 public:
-	explicit LaneMaskProjection(FoldWorklist& worklist): m_worklist(worklist) {}
+	explicit LaneMaskProjection(FoldWorklist& worklist)
+	    : m_worklist(worklist), m_visited(worklist.scratch.mask_visited), m_values(worklist.scratch.mask_values) {
+		m_visited.clear();
+		m_values[0].clear();
+		m_values[1].clear();
+	}
 
 	void Fold(Inst& inst, uint32_t wave_size) {
 		if (inst.GetOpcode() != ValueOpcode::INotEqual32 || !Immediate(Arg(inst, 1), 0u)) return;
@@ -1135,6 +1278,13 @@ private:
 		return IsImmediate(value, Type::U32) && value.U32() == expected;
 	}
 
+	const Value* FindValue(uint32_t word, const Inst* key) const {
+		for (const auto& [k, v]: m_values[word]) {
+			if (k == key) return &v;
+		}
+		return nullptr;
+	}
+
 	bool CanProjectWord(Value value, uint32_t word) {
 		m_word = word;
 		m_visited.clear();
@@ -1165,12 +1315,13 @@ private:
 		}
 		const auto* inst = value.TryInstruction();
 		if (inst == nullptr) return false;
-		if (m_values[m_word].contains(inst) || !BallotPredicate(*inst).IsEmpty()) {
+		if (FindValue(m_word, inst) != nullptr || !BallotPredicate(*inst).IsEmpty()) {
 			m_grounded    = true;
 			m_from_ballot = true;
 			return true;
 		}
-		if (!m_visited.insert(inst).second) return true;
+		if (std::ranges::find(m_visited, inst) != m_visited.end()) return true;
+		m_visited.push_back(inst);
 		const auto op = inst->GetOpcode();
 		if (op != ValueOpcode::BitwiseAnd32 && op != ValueOpcode::BitwiseOr32 &&
 		    op != ValueOpcode::BitwiseNot32 && op != ValueOpcode::SelectU32 && op != ValueOpcode::Phi)
@@ -1184,8 +1335,7 @@ private:
 	Value Project(Value value) {
 		if (value.IsImmediate()) return Value(value.U32() != 0u);
 		auto* source = value.TryInstruction();
-		if (const auto found = m_values[m_word].find(source); found != m_values[m_word].end())
-			return found->second.Resolve();
+		if (const auto* found = FindValue(m_word, source); found != nullptr) return found->Resolve();
 		if (const auto predicate = BallotPredicate(*source); !predicate.IsEmpty()) return predicate;
 		auto* block = source->Parent();
 		const auto where = m_worklist.At(*source).instruction;
@@ -1200,7 +1350,7 @@ private:
 		            : op == ValueOpcode::SelectU1
 		                ? m_worklist.Prepend(*block, where, op, {Arg(*source, 0), Value(false), Value(false)})
 		                : m_worklist.Prepend(*block, where, op, {Value(false), Value(false)});
-		m_values[m_word].emplace(source, Value(&*result));
+		m_values[m_word].emplace_back(source, Value(&*result));
 		if (op == ValueOpcode::Phi) result->SetFlags(Type::U1);
 		for (size_t arg = op == ValueOpcode::SelectU1 ? 1u : 0u; arg < source->NumArgs(); ++arg) {
 			const auto projected = Project(Arg(*source, arg));
@@ -1211,18 +1361,19 @@ private:
 		return Value(&*result).Resolve();
 	}
 
-	FoldWorklist& m_worklist;
-	std::unordered_set<const Inst*> m_visited;
-	std::array<std::unordered_map<const Inst*, Value>, 2> m_values;
-	uint32_t m_word = 0;
-	bool m_grounded = false;
-	bool m_from_ballot = false;
+	FoldWorklist&                                              m_worklist;
+	std::vector<const Inst*>&                                  m_visited;
+	std::array<std::vector<std::pair<const Inst*, Value>>, 2>& m_values;
+	uint32_t                                                   m_word = 0;
+	bool                                                       m_grounded = false;
+	bool                                                       m_from_ballot = false;
 };
 
 }
 
 void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
-	FoldWorklist worklist;
+	auto         scratch = g_constprop_pool.Acquire();
+	FoldWorklist worklist(*scratch.ptr);
 	struct WorklistGuard {
 		FoldWorklist* previous = g_active_worklist;
 		explicit WorklistGuard(FoldWorklist* active) { g_active_worklist = active; }
@@ -1235,10 +1386,7 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	worklist.Reserve(inst_count + inst_count / 4u);
 	LaneMaskProjection mask_projection(worklist);
 	for (auto* block: blocks) {
-		for (auto inst = block->begin(); inst != block->end(); ++inst) {
-			inst->SetDefinition(0, 0u);
-			worklist.Register(inst);
-		}
+		for (auto inst = block->begin(); inst != block->end(); ++inst) worklist.RegisterInitial(inst);
 	}
 	const auto drain = [&] {
 		do {
@@ -1250,7 +1398,9 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 				const auto opcode                = inst->GetOpcode();
 				if (opcode == ValueOpcode::Identity || opcode == ValueOpcode::Void) continue;
 				bool operands_changed = false;
-				mask_projection.Fold(*inst, wave_size);
+				if (opcode == ValueOpcode::INotEqual32) {
+					mask_projection.Fold(*inst, wave_size);
+				}
 				FoldInstruction(*inst->Parent(), instruction, worklist, &operands_changed);
 				if (operands_changed) {
 					worklist.QueueUsers(inst->Uses());
@@ -1269,9 +1419,16 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 		normalized = FoldReachablePhis(blocks, worklist);
 		drain();
 	} while (normalized);
-	std::vector<std::pair<uint32_t, Inst*>> bitcasts(worklist.locations.size());
-	std::unordered_map<const Inst*, Inst*>  external_bitcasts;
-	uint32_t                                block_generation = 0;
+	auto& bitcasts          = scratch.ptr->bitcasts;
+	auto& external_bitcasts = scratch.ptr->external_bitcasts;
+	if (bitcasts.size() < worklist.locations.size()) {
+		bitcasts.resize(worklist.locations.size());
+	}
+	uint32_t& block_generation = scratch.ptr->bitcast_generation;
+	if (block_generation > UINT32_MAX - static_cast<uint32_t>(blocks.size()) - 1u) {
+		std::fill(bitcasts.begin(), bitcasts.end(), std::pair<uint32_t, Inst*> {0u, nullptr});
+		block_generation = 0;
+	}
 	for (auto* block: blocks) {
 		++block_generation;
 		external_bitcasts.clear();
@@ -1289,8 +1446,18 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 					entry = {block_generation, &inst};
 				}
 			} else {
-				const auto [entry, inserted] = external_bitcasts.try_emplace(source, &inst);
-				if (!inserted) Replace(inst, Value(entry->second));
+				Inst* existing = nullptr;
+				for (const auto& [k, v]: external_bitcasts) {
+					if (k == source) {
+						existing = v;
+						break;
+					}
+				}
+				if (existing != nullptr) {
+					Replace(inst, Value(existing));
+				} else {
+					external_bitcasts.emplace_back(source, &inst);
+				}
 			}
 		}
 	}
