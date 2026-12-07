@@ -32,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <iterator>
+#include <limits>
 #include <list>
 #include <map>
 #include <memory>
@@ -39,6 +40,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 struct FcLangSet {
     std::array<bool, std::size(fontconfig_data::Languages)> known{};
@@ -108,7 +110,26 @@ private:
 };
 
 int CompareIgnoringCase(std::string_view first, std::string_view second) {
-    CaseWalker left(first), right(second);
+    const std::size_t common = std::min(first.size(), second.size());
+    std::size_t i = 0;
+    while (i < common) {
+        const auto fc = static_cast<unsigned char>(first[i]);
+        const auto sc = static_cast<unsigned char>(second[i]);
+        if (fc >= 0xc0 || sc >= 0xc0) {
+            CaseWalker left(first.substr(i)), right(second.substr(i));
+            for (;;) {
+                const auto a = left.Next();
+                const auto b = right.Next();
+                if (!a || a != b) return static_cast<int>(a) - b;
+            }
+        }
+        const auto a = Lower(fc);
+        const auto b = Lower(sc);
+        if (!a || a != b) return static_cast<int>(a) - b;
+        ++i;
+    }
+    if (first.size() == second.size()) return 0;
+    CaseWalker left(first.substr(i)), right(second.substr(i));
     for (;;) {
         const auto a = left.Next();
         const auto b = right.Next();
@@ -165,6 +186,7 @@ struct PatternValue {
 
     PatternValue() = default;
     PatternValue(PatternValue&&) noexcept = default;
+    PatternValue& operator=(PatternValue&&) noexcept = default;
     PatternValue(const PatternValue& other)
         : type(other.type), integer(other.integer), real(other.real), text(other.text), matrix(other.matrix),
           charset(RetainCharSet(other.charset.get())),
@@ -216,14 +238,20 @@ FcResult GetPatternTyped(const FcPattern* pattern, const char* object, int id, T
 }
 
 bool ValidType(std::string_view object, FcType type) {
-    for (const auto& entry : fontconfig_data::Objects) {
-        if (entry.name != object) continue;
-        if (entry.type == FcTypeInteger || entry.type == FcTypeDouble || entry.type == FcTypeRange)
-            return type == FcTypeInteger || type == FcTypeDouble;
-        if (entry.type == FcTypeLangSet) return type == FcTypeString || type == FcTypeLangSet;
-        return entry.type == type;
-    }
-    return true;
+    using Entry = std::remove_cvref_t<decltype(fontconfig_data::Objects[0])>;
+    static const auto sorted = [] {
+        std::array<Entry, std::size(fontconfig_data::Objects)> copy{};
+        std::copy(std::begin(fontconfig_data::Objects), std::end(fontconfig_data::Objects), copy.begin());
+        std::sort(copy.begin(), copy.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
+        return copy;
+    }();
+    const auto found = std::lower_bound(sorted.begin(), sorted.end(), object,
+        [](const Entry& entry, std::string_view key) { return entry.name < key; });
+    if (found == sorted.end() || found->name != object) return true;
+    if (found->type == FcTypeInteger || found->type == FcTypeDouble || found->type == FcTypeRange)
+        return type == FcTypeInteger || type == FcTypeDouble;
+    if (found->type == FcTypeLangSet) return type == FcTypeString || type == FcTypeLangSet;
+    return found->type == type;
 }
 
 bool ValuesEqual(const PatternValue& first, const PatternValue& second) {
@@ -517,20 +545,51 @@ FcBool APS5_VABI FcPatternAddMatrix(FcPattern* pattern, const char* object, cons
 
 std::vector<std::string> FontconfigLanguages_nid_no_patch(const FcLangSet* set, bool enumerate) {
     std::vector<std::string> result;
-    const auto* order = enumerate ? fontconfig_data::Languages : fontconfig_data::FormatLanguages;
-    for (std::size_t i = 0; i < std::size(fontconfig_data::Languages); ++i) {
-        const auto language = order[i];
-        const auto found = std::lower_bound(std::begin(fontconfig_data::Languages), std::end(fontconfig_data::Languages), language);
-        if (found != std::end(fontconfig_data::Languages) && *found == language &&
-            set->known[found - std::begin(fontconfig_data::Languages)]) result.emplace_back(language);
+    std::size_t count = set->extraOrder.size();
+    for (bool known : set->known) count += known ? 1 : 0;
+    result.reserve(count);
+    if (enumerate) {
+        for (std::size_t i = 0; i < std::size(fontconfig_data::Languages); ++i) {
+            if (set->known[i]) result.emplace_back(fontconfig_data::Languages[i]);
+        }
+    } else {
+        static constexpr std::size_t InvalidIndex = std::numeric_limits<std::size_t>::max();
+        static const auto formatIndices = [] {
+            std::array<std::size_t, std::size(fontconfig_data::Languages)> indices{};
+            for (std::size_t i = 0; i < indices.size(); ++i) {
+                const auto language = fontconfig_data::FormatLanguages[i];
+                const auto found = std::lower_bound(std::begin(fontconfig_data::Languages), std::end(fontconfig_data::Languages), language);
+                indices[i] = (found != std::end(fontconfig_data::Languages) && *found == language)
+                    ? static_cast<std::size_t>(found - std::begin(fontconfig_data::Languages))
+                    : InvalidIndex;
+            }
+            return indices;
+        }();
+        for (std::size_t i = 0; i < std::size(fontconfig_data::Languages); ++i) {
+            const auto index = formatIndices[i];
+            if (index != InvalidIndex && set->known[index]) result.emplace_back(fontconfig_data::FormatLanguages[i]);
+        }
     }
     for (const auto& extra : set->extraOrder) result.push_back(extra);
     return result;
 }
 
 std::string FontconfigDowncase_nid_no_patch(std::string_view text) {
-    CaseWalker walker(text);
     std::string result;
-    while (const auto c = walker.Next()) result.push_back(static_cast<char>(c));
+    result.resize(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (!c) {
+            result.resize(i);
+            return result;
+        }
+        if (c >= 0xc0) {
+            result.resize(i);
+            CaseWalker walker(text.substr(i));
+            while (const auto next = walker.Next()) result.push_back(static_cast<char>(next));
+            return result;
+        }
+        result[i] = static_cast<char>(Lower(c));
+    }
     return result;
 }
