@@ -1481,6 +1481,23 @@ void CommandProcessor::RunGarbageCollector() {
 
 #if defined(ANYPS5_KYTY)
 void CommandProcessor::WaitForRewind(bool valid, const uint32_t* control) {
+	if (!valid && control != nullptr && g_current_execution != nullptr && !g_current_execution->m_rewind_polled) {
+		const auto address = reinterpret_cast<uint64_t>(control);
+		constexpr auto bytes = sizeof(*control);
+		const bool pending = m_pipeline != nullptr &&
+		    (m_pipeline->m_executed.Load() < m_pipeline->m_untracked_guest_write ||
+		     m_pipeline->FindPendingWrite(address, bytes) != nullptr);
+		const bool gpu_writable = GuestRange {address, bytes}.Valid() &&
+		    (m_renderer.GetBufferCache().IndirectWritesPending() ||
+		     m_renderer.GetTextureCache().MayHoldGpuModifiedImages(address, bytes) ||
+		     LibKernel::Memory::MayHaveGpuBytesAhead(address, bytes));
+		if (!pending && !gpu_writable && !GetScheduler().HasPendingGuestOperations(address, bytes)) {
+			Common::SpinWait spin(std::chrono::microseconds(20));
+			const auto value = g_current_execution->PollRewindOnce(*control, [&] { return spin.Spin(); });
+			EXIT_NOT_IMPLEMENTED((value & ~0x81000000u) != 0);
+			valid = (value & 0x80000000u) != 0u;
+		}
+	}
 	if (!valid) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->NoteBlockedRewind(reinterpret_cast<uint64_t>(control));
@@ -1762,7 +1779,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 						if (pending != 0) {
 							scheduler.Wait(pending);
 							scheduler.WaitPriorityOperations(pending);
-							scheduler.PopPendingOperations();
+							scheduler.PopPendingOperations(true);
 						}
 					}
 					if (gpu_ordered) {
@@ -2527,11 +2544,41 @@ bool GuestGpu::OtherQueueWaitsOn(uint64_t address, uint64_t size) const {
 	return false;
 }
 
-bool GuestGpu::HasReadyCommands() {
+bool GuestGpu::HasReadyCommands(std::optional<uint32_t> exclude_queue) {
 	Common::LockGuard lock(m_queue_mutex);
-	return std::ranges::any_of(m_queues, [](const auto& queue) {
-		return !queue.empty() && !queue.front().blocked && queue.front().type == SubmissionType::Commands;
-	});
+	for (uint32_t id = 0; id < QueueCount; ++id) {
+		if (exclude_queue && id == *exclude_queue) {
+			continue;
+		}
+		const auto& queue = m_queues[id];
+		if (!queue.empty() && !queue.front().blocked && queue.front().type == SubmissionType::Commands) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void GuestGpu::ResetDeferredFlush() noexcept {
+	m_deferred_flush_count    = 0;
+	m_deferred_flush_start_ns = 0;
+}
+
+bool GuestGpu::CanDeferFlush(bool has_ready) noexcept {
+	constexpr uint32_t MaxDeferredFlushes = 8;
+	constexpr int64_t  MaxDeferredFlushNs = 1'000'000;
+	if (!has_ready) {
+		return false;
+	}
+	const auto now = Common::SteadyNs();
+	if (m_deferred_flush_count == 0) {
+		m_deferred_flush_start_ns = now;
+	}
+	if (m_deferred_flush_count >= MaxDeferredFlushes ||
+	    now - m_deferred_flush_start_ns >= MaxDeferredFlushNs) {
+		return false;
+	}
+	++m_deferred_flush_count;
+	return true;
 }
 
 bool GuestGpu::Process(Submission& submission) {
@@ -2564,15 +2611,34 @@ bool GuestGpu::Process(Submission& submission) {
 			    (!execution.m_buffer_stack.empty() && execution.m_buffer_stack.back().fetch_sequence != 0);
 			const bool waiting_on_host = execution.m_wait_probe &&
 			    execution.m_wait_probe->result.load(std::memory_order_acquire) == Pm4Execution::WaitResult::Failed;
+			const bool waiting_on_rewind = !complete && execution.m_current_opcode == Pm4::IT_REWIND;
 			if (waiting_on_host && execution.m_wait_probe->flushed_sample &&
 			    ProgressEpoch() == execution.m_wait_probe->sampled_progress_epoch) {
 				m_batch_open = false;
+				ResetDeferredFlush();
 			}
-			if (m_batch_open && !submission.yielded &&
-			    ((!waiting_for_sample && (!complete || !HasReadyCommands())) ||
-			     (waiting_on_host && !HasReadyCommands()))) {
-				cp.BufferFlush(!complete);
-				m_batch_open = false;
+			const bool deferred_active = m_deferred_flush_count != 0;
+			if (m_batch_open) {
+				const bool can_defer_blocked = waiting_on_host || waiting_on_rewind;
+				bool flush = false;
+				if (submission.yielded) {
+					flush = deferred_active && !CanDeferFlush(true);
+				} else if (!waiting_for_sample && !complete && !waiting_on_rewind) {
+					flush = true;
+				} else if ((!waiting_for_sample && complete) || can_defer_blocked) {
+					const bool ready =
+					    HasReadyCommands(complete ? std::nullopt : std::optional<uint32_t> {m_current_queue});
+					if (deferred_active || can_defer_blocked) {
+						flush = !CanDeferFlush(ready);
+					} else {
+						flush = !ready;
+					}
+				}
+				if (flush) {
+					cp.BufferFlush(!complete || deferred_active);
+					m_batch_open = false;
+					ResetDeferredFlush();
+				}
 			}
 #if defined(ANYPS5_KYTY)
 			if (submission.execution.MadeProgress()) {
@@ -2584,6 +2650,8 @@ bool GuestGpu::Process(Submission& submission) {
 					    range.begin, range.end - range.begin, submission.wait_flushed);
 					if (newest != 0) {
 						cp.BufferFlush();
+						m_batch_open = false;
+						ResetDeferredFlush();
 						submission.wait_flushed = newest;
 					}
 				}
@@ -2610,6 +2678,7 @@ bool GuestGpu::Process(Submission& submission) {
 #endif
 			cp.BufferFlush();
 			m_batch_open = false;
+			ResetDeferredFlush();
 			cp.Reset();
 			break;
 	}
@@ -2784,6 +2853,7 @@ void CommandProcessor::SuspendPm4() {
 
 void CommandProcessor::ResumePm4(Pm4Execution& execution) {
 	execution.m_compare_counted = false;
+	execution.m_rewind_polled = false;
 	const auto started = std::exchange(execution.m_suspend_started, {});
 	if (started == std::chrono::steady_clock::time_point{}) return;
 	using Counter = Common::FrameProfile::Counter;

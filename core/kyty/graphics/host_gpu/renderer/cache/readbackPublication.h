@@ -17,6 +17,7 @@ public:
 
 		const uint64_t          begin, end;
 		std::vector<uint64_t>   follower_pages;
+		std::atomic<bool>       gpu_copied {false};
 		std::atomic<bool>       copied {false};
 		std::atomic<bool>       released {false};
 		std::atomic<bool>       superseded {false};

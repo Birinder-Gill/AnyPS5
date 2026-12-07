@@ -738,6 +738,70 @@ void StormRetirement() {
     now += 1000;
     Require(tracker.ShouldRetire(slow_page, clock), "a subsequent burst on the slow page did not retire");
 
+    Replay::ReplayStormTracker deferred_tracker;
+    std::uint64_t              deferred_now = 1'000'000ull;
+    const auto                 deferred_clock = [&] { return deferred_now; };
+    constexpr std::uint64_t    DeferredPage   = 0x210000000ull;
+    bool                       allow_retire   = false;
+    int                        can_retire_calls = 0;
+    const auto                 can_retire_probe = [&](std::uint64_t addr) {
+        Require(addr == DeferredPage, "can_retire received an unexpected address");
+        ++can_retire_calls;
+        return allow_retire;
+    };
+    for (std::uint64_t i = 0; i < Replay::ReplayStormTracker::Threshold; i++) {
+        deferred_now += 1000;
+        Require(!deferred_tracker.ShouldRetire(DeferredPage, deferred_clock, can_retire_probe),
+                "a burst retired while can_retire returned false");
+    }
+    Require(can_retire_calls == 1, "deferred threshold hit did not query can_retire exactly once");
+    for (std::uint64_t i = 1; i < 32u; i++) {
+        deferred_now += 1000;
+        Require(!deferred_tracker.ShouldRetire(DeferredPage, deferred_clock, can_retire_probe),
+                "deferred burst re-checked or retired before 32 additional hits");
+    }
+    Require(can_retire_calls == 1, "deferred burst re-queried can_retire too early");
+    allow_retire = true;
+    deferred_now += 1000;
+    Require(deferred_tracker.ShouldRetire(DeferredPage, deferred_clock, can_retire_probe),
+            "deferred page did not retire promptly once can_retire became true without consuming cooldown");
+    Require(can_retire_calls == 2, "deferred retry did not re-query can_retire");
+
+    Replay::ReplayStormTracker backoff_tracker;
+    std::uint64_t              backoff_now   = 1'000'000ull;
+    const auto                 backoff_clock = [&] { return backoff_now; };
+    constexpr std::uint64_t    BackoffPage   = 0x220000000ull;
+    const auto                 run_burst     = [&](std::uint64_t address) {
+        for (std::uint64_t i = 0; i < Replay::ReplayStormTracker::Threshold; i++) {
+            backoff_now += 1000;
+            if (backoff_tracker.ShouldRetire(address, backoff_clock)) return true;
+        }
+        return false;
+    };
+    Require(run_burst(BackoffPage), "initial burst did not retire");
+    std::uint64_t last_retired = backoff_now;
+    const std::array<std::uint64_t, 6> expected_cooldowns {
+        50'000'000ull,  100'000'000ull, 200'000'000ull,
+        400'000'000ull, 800'000'000ull, 800'000'000ull,
+    };
+    for (const auto cooldown : expected_cooldowns) {
+        backoff_now = last_retired + cooldown - 10'000'000ull;
+        Require(!run_burst(BackoffPage), "page retired before adaptive backoff cooldown elapsed");
+        backoff_now = last_retired + cooldown;
+        Require(run_burst(BackoffPage), "page did not retire once adaptive backoff cooldown elapsed");
+        last_retired = backoff_now;
+    }
+    backoff_now = last_retired + Replay::ReplayStormTracker::BackoffResetNs + 1'000'000ull;
+    Require(run_burst(BackoffPage), "page did not retire after quiet period exceeding backoff reset");
+    last_retired = backoff_now;
+    backoff_now  = last_retired + Replay::ReplayStormTracker::CooldownNs - 10'000'000ull;
+    Require(!run_burst(BackoffPage), "page retired before base cooldown after backoff reset");
+    constexpr auto CollidingPage = BackoffPage ^ (0x101ull * PageSize);
+    Require(!run_burst(CollidingPage), "a colliding page erased the retirement cooldown");
+    Require(!run_burst(BackoffPage), "returning to the original page erased the retirement cooldown");
+    backoff_now  = last_retired + Replay::ReplayStormTracker::CooldownNs;
+    Require(run_burst(BackoffPage), "adaptive backoff did not reset to base cooldown after quiet period");
+
     Replay::ReplayStormTracker live_tracker;
     g_storm_now.store(0, std::memory_order_relaxed);
     g_storm = &live_tracker;

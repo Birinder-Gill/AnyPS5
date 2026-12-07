@@ -6,6 +6,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <span>
+#include <utility>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -89,20 +90,25 @@ inline std::atomic<bool> g_broken {false};
 struct ReplayStormSlot {
     std::atomic<std::uint64_t> page_and_count {0};
     std::atomic<std::uint64_t> window_ns {0};
-    std::atomic<std::uint64_t> retired_ns {UINT64_MAX};
+    std::atomic<std::uint64_t> retirement {UINT64_MAX};
 };
 
 struct ReplayStormTracker {
-    static constexpr std::size_t   Slots        = 256u;
-    static constexpr std::uint64_t Threshold    = 256u;
-    static constexpr std::uint64_t WindowNs     = 50'000'000ull;
-    static constexpr std::uint64_t CooldownNs   = 50'000'000ull;
-    static constexpr std::uint64_t NeverRetired = UINT64_MAX;
+    static constexpr std::size_t   Slots          = 256u;
+    static constexpr std::uint64_t Threshold      = 256u;
+    static constexpr std::uint64_t WindowNs       = 50'000'000ull;
+    static constexpr std::uint64_t CooldownNs     = 50'000'000ull;
+    static constexpr std::uint64_t MaxCooldownNs  = 800'000'000ull;
+    static constexpr std::uint64_t BackoffResetNs = 2'000'000'000ull;
+    static constexpr std::uint64_t NeverRetired   = UINT64_MAX;
+    static constexpr std::uint64_t CooldownMask   = 7u;
+    static constexpr std::uint64_t MaxBackoff     = 4u;
+    static_assert((CooldownNs << MaxBackoff) == MaxCooldownNs);
 
     alignas(64) ReplayStormSlot slots[Slots];
 
-    template <typename NowNs>
-    bool ShouldRetire(std::uint64_t address, NowNs&& now_ns) {
+    template <typename NowNs, typename CanRetire>
+    bool ShouldRetire(std::uint64_t address, NowNs&& now_ns, CanRetire&& can_retire) {
         const std::uint64_t page  = address >> 12u;
         auto&               slot  = slots[(page ^ (page >> 8u) ^ (page >> 16u)) & (Slots - 1u)];
         const std::uint64_t prev  = slot.page_and_count.load(std::memory_order_relaxed);
@@ -124,15 +130,32 @@ struct ReplayStormTracker {
                 slot.page_and_count.store((page << 12u) | 1u, std::memory_order_relaxed);
                 return false;
             }
-            std::uint64_t last = slot.retired_ns.load(std::memory_order_relaxed);
-            if ((last == NeverRetired || (now >= last && now - last >= CooldownNs)) &&
-                slot.retired_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
-                slot.page_and_count.store(page << 12u, std::memory_order_relaxed);
-                return true;
+            auto       retirement = slot.retirement.load(std::memory_order_relaxed);
+            const auto time       = now & ~CooldownMask;
+            const auto last       = retirement & ~CooldownMask;
+            const auto backoff    = retirement & CooldownMask;
+            const bool first      = retirement == NeverRetired;
+            if (first || (time >= last && time - last >= (CooldownNs << backoff))) {
+                if (!can_retire(address)) {
+                    slot.page_and_count.store((page << 12u) | (Threshold - 32u), std::memory_order_relaxed);
+                    return false;
+                }
+                const auto next_backoff = first || time - last > BackoffResetNs
+                                              ? 0u : (backoff < MaxBackoff ? backoff + 1u : MaxBackoff);
+                if (slot.retirement.compare_exchange_strong(retirement, time | next_backoff,
+                                                           std::memory_order_relaxed)) {
+                    slot.page_and_count.store(page << 12u, std::memory_order_relaxed);
+                    return true;
+                }
             }
         }
         slot.page_and_count.store((page << 12u) | count, std::memory_order_relaxed);
         return false;
+    }
+
+    template <typename NowNs>
+    bool ShouldRetire(std::uint64_t address, NowNs&& now_ns) {
+        return ShouldRetire(address, std::forward<NowNs>(now_ns), [](std::uint64_t) { return true; });
     }
 };
 

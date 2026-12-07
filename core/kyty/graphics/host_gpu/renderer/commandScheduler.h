@@ -52,7 +52,7 @@ public:
 	uint64_t       Submit(SubmitInfo submit = {}, std::source_location where = std::source_location::current());
 	void                      Shutdown();
 	void                      Wait(uint64_t tick, std::source_location where = std::source_location::current());
-	void                      PopPendingOperations();
+	void                      PopPendingOperations(bool wait_priority = false);
 	void                      DrainPriorityOperations();
 	[[nodiscard]] bool        DrainPriorityOperationsUntil(std::chrono::steady_clock::time_point deadline);
 	[[nodiscard]] uint64_t PendingGuestTick(uint64_t address, uint64_t size);
@@ -107,6 +107,7 @@ public:
 		return m_command;
 	}
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
+	[[nodiscard]] uint64_t         KnownGpuTick() const noexcept { return m_master.KnownGpuTick(); }
 	[[nodiscard]] bool             IsFree(uint64_t tick);
 	[[nodiscard]] MasterSemaphore& GetMasterSemaphore() noexcept { return m_master; }
 	[[nodiscard]] DynamicState&    GetDynamicState() noexcept { return m_dynamic_state; }
@@ -189,6 +190,7 @@ private:
 	static void WriteSnapshot(void* self, std::FILE* file);
 	void PriorityOperationsThread(std::stop_token stop);
 	void UpdateOldestPriorityTick() noexcept KYTY_REQUIRES(m_operation_mutex);
+	[[nodiscard]] bool PriorityPendingThroughLocked(uint64_t tick) const noexcept KYTY_REQUIRES(m_operation_mutex);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 #if defined(ANYPS5_KYTY)
 	struct FlipCompletion {
@@ -218,6 +220,8 @@ private:
 	std::queue<PendingOperation> m_priority_operations KYTY_GUARDED_BY(m_operation_mutex);
 	Common::AnnotatedMutex       m_operation_mutex;
 	std::condition_variable      m_operation_available;
+	std::condition_variable      m_priority_done;
+	uint32_t                     m_priority_waiters KYTY_GUARDED_BY(m_operation_mutex) = 0;
 	std::jthread                 m_priority_thread;
 	OperationState               m_operation_state KYTY_GUARDED_BY(m_operation_mutex) = OperationState::Open;
 	uint64_t                     m_priority_active_tick KYTY_GUARDED_BY(m_operation_mutex) = 0;
