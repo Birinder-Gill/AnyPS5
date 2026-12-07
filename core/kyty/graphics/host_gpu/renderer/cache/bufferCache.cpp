@@ -2289,14 +2289,17 @@ void BufferCache::RequestUnimportedRange(uint64_t vaddr, uint64_t size) {
 bool BufferCache::SettleInFlightReadbacks(uint64_t vaddr, uint64_t size) {
 	uint64_t tick = 0;
 	{
+		std::vector<ReadbackPublication::Ticket> publications;
 		std::lock_guard readback_lock(m_readback_state_mutex);
-		tick = InFlightReadbackTick(vaddr, vaddr + size);
+		tick = FindInFlightReadback(vaddr, vaddr + size, publications);
 	}
 	if (tick == 0 || tick >= m_scheduler.CurrentTick()) return false;
 	m_scheduler.Wait(tick);
 	m_scheduler.WaitPriorityOperations(tick);
 	std::lock_guard readback_lock(m_readback_state_mutex);
-	std::erase_if(m_inflight_readbacks, [tick](const InFlightReadback& readback) { return readback.tick <= tick; });
+	std::erase_if(m_inflight_readbacks, [tick](const InFlightReadback& readback) {
+		return !readback.publication && readback.tick <= tick;
+	});
 	return true;
 }
 

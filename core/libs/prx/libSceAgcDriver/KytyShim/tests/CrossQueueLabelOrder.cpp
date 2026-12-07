@@ -87,6 +87,25 @@ struct BufferCacheTestAccess {
 		ScopedMainQueueInFlight(const ScopedMainQueueInFlight&)            = delete;
 		ScopedMainQueueInFlight& operator=(const ScopedMainQueueInFlight&) = delete;
 	};
+	struct ScopedCopyQueueInFlight {
+		BufferCache&                cache;
+		ReadbackPublication::Ticket publication;
+
+		ScopedCopyQueueInFlight(BufferCache& cache_ref, uint64_t begin, uint64_t end, uint64_t tick,
+		                        ReadbackPublication::Ticket ticket)
+		    : cache(cache_ref), publication(std::move(ticket)) {
+			std::lock_guard lock(cache.m_readback_state_mutex);
+			cache.m_inflight_readbacks.push_back({begin, end, tick, 0, publication});
+		}
+		~ScopedCopyQueueInFlight() {
+			std::lock_guard lock(cache.m_readback_state_mutex);
+			std::erase_if(cache.m_inflight_readbacks, [this](const BufferCache::InFlightReadback& readback) {
+				return readback.publication == publication;
+			});
+		}
+		ScopedCopyQueueInFlight(const ScopedCopyQueueInFlight&)            = delete;
+		ScopedCopyQueueInFlight& operator=(const ScopedCopyQueueInFlight&) = delete;
+	};
 };
 
 }
@@ -987,6 +1006,40 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 				}
 			}
 			BufferCacheTestAccess::DiscardGpuWrites(buffers, contended_label, sizeof(Value32));
+		}
+		if (failure == nullptr) {
+			const auto settle_label = block + 0xE000u;
+			(void)buffers.ObtainRange(settle_label, sizeof(Value32), true, true);
+			buffers.FillBuffer(settle_label, sizeof(Value32), FillPattern, false);
+			const auto tick_settle = scheduler.CurrentTick();
+			scheduler.Flush();
+			WaitForTick(scheduler, tick_settle);
+			auto publication = std::make_shared<ReadbackPublication::Request>(
+			    Common::AlignDown(settle_label, TRACKER_PAGE_SIZE),
+			    Common::AlignUp(settle_label + sizeof(Value32), TRACKER_PAGE_SIZE));
+			const BufferCacheTestAccess::ScopedCopyQueueInFlight copy_inflight(
+			    buffers, settle_label, settle_label + sizeof(Value32), tick_settle, publication);
+			{
+				const BufferCacheTestAccess::ScopedMainQueueInFlight main_inflight(
+				    buffers, settle_label, settle_label + sizeof(Value32), tick_settle);
+				Require(!buffers.WriteGpuLabel(settle_label, &Value32, sizeof(Value32)),
+				        "WriteGpuLabel accepted a label behind a finished main-queue readback");
+				Require(buffers.SettleInFlightReadbacks(settle_label, sizeof(Value32)),
+				        "SettleInFlightReadbacks did not settle a finished main-queue readback");
+				Require(BufferCacheTestAccess::HasActiveInFlightPublication(buffers, settle_label,
+				                                                            settle_label + sizeof(Value32)),
+				        "SettleInFlightReadbacks dropped a copy-queue readback that was not copied yet");
+			}
+			publication->copied.store(true, std::memory_order_release);
+			publication->copied.notify_all();
+			Require(buffers.WriteGpuLabel(settle_label, &Value32, sizeof(Value32)),
+			        "WriteGpuLabel refused the label after its main-queue readback settled");
+			Require(publication->superseded.load(std::memory_order_acquire),
+			        "WriteGpuLabel did not supersede the copy-queue readback after settling");
+			const auto tick_settled_label = scheduler.CurrentTick();
+			scheduler.Flush();
+			WaitForTick(scheduler, tick_settled_label);
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, settle_label, sizeof(Value32));
 		}
 		scheduler.Finish();
 		renderer.UnmapMemory(raw, Mapped);
