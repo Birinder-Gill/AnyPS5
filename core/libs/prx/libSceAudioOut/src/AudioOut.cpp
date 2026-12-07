@@ -322,13 +322,30 @@ static const void* prepareBuffer(const Port& port, const void* data, std::vector
     return buf.data();
 }
 
-static const float* prepareVibration(Port& port, const void* data) {
+template <typename TValue>
+struct BorrowedScratch {
+    Port& port;
+    std::vector<TValue>& slot;
+    std::unique_lock<std::mutex>& lock;
+    std::vector<TValue> buf;
+
+    BorrowedScratch(Port& port, std::vector<TValue>& slot, std::unique_lock<std::mutex>& lock)
+        : port(port), slot(slot), lock(lock), buf(std::move(slot)) {}
+
+    ~BorrowedScratch() {
+        if (lock.owns_lock() && port.used && slot.capacity() < buf.capacity()) {
+            slot = std::move(buf);
+        }
+    }
+};
+
+static const float* prepareVibration(const Port& port, const void* data, std::vector<std::uint8_t>& prepareBuf, std::vector<float>& vibrationBuf) {
     checkedBufferSize(port.samplesNum, AUDIO_OUT2_PAD_CHANNELS, sizeof(float));
-    const auto* samples = prepareBuffer(port, data, port.prepareBuf);
+    const auto* samples = prepareBuffer(port, data, prepareBuf);
     const std::size_t padCount = static_cast<std::size_t>(port.samplesNum) * AUDIO_OUT2_PAD_CHANNELS;
-    port.vibrationBuf.resize(padCount);
-    std::fill(port.vibrationBuf.begin(), port.vibrationBuf.end(), 0.0f);
-    float* padData = port.vibrationBuf.data();
+    vibrationBuf.resize(padCount);
+    std::fill(vibrationBuf.begin(), vibrationBuf.end(), 0.0f);
+    float* padData = vibrationBuf.data();
     constexpr float unity[2] = {1.0f, 1.0f};
     if (formatIsFloat(port.format)) {
         const auto* src = static_cast<const float*>(samples);
@@ -372,17 +389,19 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         return;
     }
 
+    BorrowedScratch<std::uint8_t> prepareScratch(port, port.prepareBuf, lock);
+    BorrowedScratch<float> padFramesScratch(port, port.padFramesBuf, lock);
     const void* queueData = nullptr;
     std::uint32_t queueSize = 0;
     if (port.type == PORT_TYPE_VIBRATION) {
         queueSize = checkedBufferSize(port.samplesNum, port.padLayout.channels, sizeof(float));
-        const float* pad = prepareVibration(port, data);
-        port.padFramesBuf.resize(static_cast<std::size_t>(port.samplesNum) * port.padLayout.channels);
-        AudioOut2WritePadFrames(pad, port.padLayout, port.padFramesBuf.data(), port.samplesNum, Pad::RumblePercent());
-        queueData = port.padFramesBuf.data();
+        const float* pad = prepareVibration(port, data, prepareScratch.buf, port.vibrationBuf);
+        padFramesScratch.buf.resize(static_cast<std::size_t>(port.samplesNum) * port.padLayout.channels);
+        AudioOut2WritePadFrames(pad, port.padLayout, padFramesScratch.buf.data(), port.samplesNum, Pad::RumblePercent());
+        queueData = padFramesScratch.buf.data();
     } else {
-        queueData = prepareBuffer(port, data, port.prepareBuf);
-        queueData = HostGainFilter(port.hostGain, HostVolumeGain_nid_no_patch(), queueData, formatIsFloat(port.format), port.samplesNum, static_cast<unsigned>(port.channels), port.prepareBuf);
+        queueData = prepareBuffer(port, data, prepareScratch.buf);
+        queueData = HostGainFilter(port.hostGain, HostVolumeGain_nid_no_patch(), queueData, formatIsFloat(port.format), port.samplesNum, static_cast<unsigned>(port.channels), prepareScratch.buf);
         queueSize = checkedBufferSize(port.samplesNum, static_cast<std::uint32_t>(port.channels), bytesPerSample(port.format));
     }
 
@@ -425,10 +444,16 @@ static void outputVirtualPort(Port& port, const void* data, std::unique_lock<std
     if (data != nullptr) {
         checkedBufferSize(port.samplesNum, static_cast<std::uint32_t>(port.channels), bytesPerSample(port.format));
     }
-    const float* pad = port.type == PORT_TYPE_VIBRATION && data != nullptr ? prepareVibration(port, data) : nullptr;
+    BorrowedScratch<float> vibrationScratch(port, port.vibrationBuf, lock);
+    bool hasPad = false;
+    if (port.type == PORT_TYPE_VIBRATION && data != nullptr) {
+        prepareVibration(port, data, port.prepareBuf, vibrationScratch.buf);
+        hasPad = !vibrationScratch.buf.empty();
+    }
     paceVirtualPort(port, data != nullptr, lock);
     const auto source = static_cast<int>(&port - g_ports) + 1;
     if (port.type == PORT_TYPE_VIBRATION && data == nullptr) PadClearLegacyAudioHaptics_nid_postfix(source);
+    const float* pad = hasPad ? vibrationScratch.buf.data() : nullptr;
     if (pad != nullptr && PadHapticStreamOpen_nid_postfix()) {
         PadSubmitHapticFrames_nid_postfix(pad + AUDIO_OUT2_PAD_VIBRATION_LEFT, pad + AUDIO_OUT2_PAD_VIBRATION_RIGHT, AUDIO_OUT2_PAD_CHANNELS, port.samplesNum, port.freq);
     } else if (pad != nullptr) {
