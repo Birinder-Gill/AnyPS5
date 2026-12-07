@@ -34,6 +34,7 @@ constexpr std::int64_t NEVER = std::numeric_limits<std::int64_t>::max();
 constexpr std::int64_t EARLIEST = std::numeric_limits<std::int64_t>::min();
 
 struct Cookie {
+    std::uint64_t keyHash = 0;
     std::string name;
     std::string value;
     std::string domain;
@@ -45,7 +46,6 @@ struct Cookie {
 
 struct CookieBox {
     std::vector<Cookie> cookies;
-    std::vector<std::uint64_t> keyHashes;
     std::unordered_map<std::string, std::size_t> domainCounts;
     std::uint32_t maxNum = DEFAULT_MAX_NUM;
     std::uint32_t maxNumPerDomain = DEFAULT_MAX_NUM_PER_DOMAIN;
@@ -335,12 +335,10 @@ void RemoveExpired(CookieBox& box, std::int64_t now) {
         if (box.cookies[i].expiry < earliest) earliest = box.cookies[i].expiry;
         if (keep != i) {
             box.cookies[keep] = std::move(box.cookies[i]);
-            box.keyHashes[keep] = box.keyHashes[i];
         }
         ++keep;
     }
     box.cookies.erase(box.cookies.begin() + static_cast<std::ptrdiff_t>(keep), box.cookies.end());
-    box.keyHashes.resize(keep);
     box.currentInuseSize = size;
     box.earliestExpiry = earliest;
 }
@@ -357,7 +355,6 @@ void MakeRoom(CookieBox& box, const std::string& domain) {
                     box.currentInuseSize -= StoredSize(box.cookies[i]);
                     DecrementDomainCount(box, domain);
                     box.cookies.erase(box.cookies.begin() + static_cast<std::ptrdiff_t>(i));
-                    box.keyHashes.erase(box.keyHashes.begin() + static_cast<std::ptrdiff_t>(i));
                     break;
                 }
             }
@@ -372,12 +369,10 @@ void MakeRoom(CookieBox& box, const std::string& domain) {
                 }
                 if (keep != i) {
                     box.cookies[keep] = std::move(box.cookies[i]);
-                    box.keyHashes[keep] = box.keyHashes[i];
                 }
                 ++keep;
             }
             box.cookies.erase(box.cookies.begin() + static_cast<std::ptrdiff_t>(keep), box.cookies.end());
-            box.keyHashes.resize(keep);
         }
     }
     if (box.cookies.size() >= box.maxNum) {
@@ -387,7 +382,6 @@ void MakeRoom(CookieBox& box, const std::string& domain) {
             DecrementDomainCount(box, box.cookies[i].domain);
         }
         box.cookies.erase(box.cookies.begin(), box.cookies.begin() + static_cast<std::ptrdiff_t>(evicted));
-        box.keyHashes.erase(box.keyHashes.begin(), box.keyHashes.begin() + static_cast<std::ptrdiff_t>(evicted));
         box.removedNum += static_cast<std::uint32_t>(evicted);
     }
     if (box.cookies.empty()) box.earliestExpiry = NEVER;
@@ -458,13 +452,12 @@ int StoreCookie(CookieBox& box, const UrlView& url, std::string_view text, std::
     const std::string_view finalDomain = hasDomain ? domainView : url.host;
     const std::string_view finalPath = pathAttr ? *pathAttr : DefaultPath(url.path);
     const std::uint64_t keyHash = CookieKeyHash(nameView, finalDomain, finalPath);
-    for (std::size_t i = 0; i < box.keyHashes.size(); ++i) {
-        if (box.keyHashes[i] == keyHash && box.cookies[i].name == nameView &&
+    for (std::size_t i = 0; i < box.cookies.size(); ++i) {
+        if (box.cookies[i].keyHash == keyHash && box.cookies[i].name == nameView &&
             box.cookies[i].domain == finalDomain && box.cookies[i].path == finalPath) {
             box.currentInuseSize -= StoredSize(box.cookies[i]);
             DecrementDomainCount(box, box.cookies[i].domain);
             box.cookies.erase(box.cookies.begin() + static_cast<std::ptrdiff_t>(i));
-            box.keyHashes.erase(box.keyHashes.begin() + static_cast<std::ptrdiff_t>(i));
             break;
         }
     }
@@ -473,6 +466,7 @@ int StoreCookie(CookieBox& box, const UrlView& url, std::string_view text, std::
         return 0;
     }
     Cookie cookie{};
+    cookie.keyHash = keyHash;
     cookie.name.assign(nameView);
     if (hasValue) cookie.value.assign(valueView);
     cookie.domain.assign(finalDomain);
@@ -482,11 +476,16 @@ int StoreCookie(CookieBox& box, const UrlView& url, std::string_view text, std::
     cookie.secure = secure;
     RemoveExpired(box, now);
     MakeRoom(box, cookie.domain);
-    box.currentInuseSize += StoredSize(cookie);
-    if (cookie.expiry < box.earliestExpiry) box.earliestExpiry = cookie.expiry;
-    ++box.domainCounts[cookie.domain];
-    box.keyHashes.push_back(keyHash);
-    box.cookies.push_back(std::move(cookie));
+    auto [domain, inserted] = box.domainCounts.try_emplace(cookie.domain, 0);
+    try {
+        box.cookies.push_back(std::move(cookie));
+    } catch (...) {
+        if (inserted) box.domainCounts.erase(domain);
+        throw;
+    }
+    ++domain->second;
+    box.currentInuseSize += StoredSize(box.cookies.back());
+    if (expiry < box.earliestExpiry) box.earliestExpiry = expiry;
     RecordUsage(box);
     return 0;
 }
@@ -582,7 +581,6 @@ void Http2FlushCookies(int cookieBoxId) {
     const auto box = g_cookieBoxes.find(cookieBoxId);
     if (box != g_cookieBoxes.end()) {
         box->second.cookies.clear();
-        box->second.keyHashes.clear();
         box->second.domainCounts.clear();
         box->second.currentInuseSize = 0;
         box->second.earliestExpiry = NEVER;
