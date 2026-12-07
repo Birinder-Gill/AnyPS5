@@ -470,9 +470,12 @@ CacheControl ParseCacheControl(const Headers& headers) {
                 name = trimmed;
             } else if (eq + 1 == trimmed.size()) {
                 name = trimmed.substr(0, eq);
-            } else if (trimmed.find('=', eq + 1) == std::string_view::npos) {
-                name = trimmed.substr(0, eq);
-                value = trimmed.substr(eq + 1);
+            } else {
+                const auto second = trimmed.find('=', eq + 1);
+                if (second == std::string_view::npos || second + 1 == trimmed.size()) {
+                    name = trimmed.substr(0, eq);
+                    value = trimmed.substr(eq + 1, second - eq - 1);
+                }
             }
         }
         if (!value.empty()) {
@@ -661,7 +664,6 @@ Decision Validate(const Headers& requestHeaders, Entry& entry) {
 
 int ConvertHeaders(std::size_t count, const HttpCacheHeader* source, Headers& headers) {
     if (source == nullptr) return count != 0 ? ErrorInvalidValue : 0;
-    headers.reserve(headers.size() + count);
     for (std::size_t i = 0; i < count; ++i) {
         if (source[i].name == nullptr || source[i].value == nullptr) return ErrorInvalidValue;
         Append(headers, source[i].name, source[i].value);
