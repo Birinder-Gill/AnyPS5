@@ -14,8 +14,6 @@ from pathlib import Path, PureWindowsPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import base_ref
 
-EXTRA_BASES = ("refs/remotes/upstream/AnyKyty", "refs/remotes/origin/AnyKyty", "refs/heads/AnyKyty")
-
 CPP =(".cpp", ".cc", ".cxx", ".c")
 DROP = ("-c", "-MD", "-MMD", "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
         "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
@@ -192,14 +190,7 @@ def resolve_base(root, name=None):
         target = sym.stdout.strip()
         if sym.returncode == 0 and target and ref_exists(root, target):
             return target
-    try:
-        return base_ref.resolve(root, None)
-    except ValueError:
-        pass
-    for candidate in EXTRA_BASES:
-        if ref_exists(root, candidate):
-            return candidate
-    raise ValueError(f"no base branch found ({', '.join(base_ref.CANDIDATES + EXTRA_BASES)}); fetch the upstream remote or pass --base")
+    return base_ref.resolve(root, None)
 
 
 def changed(root, base):
