@@ -183,7 +183,6 @@ std::uint64_t imagePitch(const DecodeTarget& target, std::uint32_t outputWidth) 
 }
 
 bool copyOutRows(std::uint8_t* output, const std::uint8_t* src, std::size_t rowSize, std::uint64_t pitch, std::uint32_t height) {
-    if (pitch == rowSize) return GuestCopyOut_nid_no_patch(output, src, rowSize * height);
     for (std::uint32_t y = 0; y < height; ++y) {
         if (!GuestCopyOut_nid_no_patch(output + y * pitch, src + y * rowSize, rowSize)) return false;
     }
@@ -304,17 +303,14 @@ std::int32_t writeY8U8Y8V8(const Decoder::Jpeg::Header& header, std::span<const 
     const std::uint32_t pairs = (outputWidth + 1) / 2;
     const std::size_t rowBytes = static_cast<std::size_t>(pairs) * 4;
     auto* output = static_cast<std::uint8_t*>(target.image);
-    const bool contiguous = pitch == rowBytes;
-    const auto buffer = std::make_unique_for_overwrite<std::uint8_t[]>(contiguous ? rowBytes * outputHeight : rowBytes);
+    const auto row = std::make_unique_for_overwrite<std::uint8_t[]>(rowBytes);
     for (std::uint32_t y = 0; y < outputHeight; ++y) {
         const std::uint8_t* luma = image->planes[0].data() + static_cast<std::size_t>(y) * lumaStride;
         const std::uint8_t* blue = gray ? nullptr : image->planes[1].data() + static_cast<std::size_t>(y / vertical) * chromaStride;
         const std::uint8_t* red = gray ? nullptr : image->planes[2].data() + static_cast<std::size_t>(y / vertical) * chromaStride;
-        std::uint8_t* dstRow = contiguous ? buffer.get() + static_cast<std::size_t>(y) * rowBytes : buffer.get();
-        packY8U8Y8V8Row(outputWidth, gray, horizontal, luma, blue, red, dstRow);
-        if (!contiguous && !GuestCopyOut_nid_no_patch(output + y * pitch, dstRow, rowBytes)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+        packY8U8Y8V8Row(outputWidth, gray, horizontal, luma, blue, red, row.get());
+        if (!GuestCopyOut_nid_no_patch(output + y * pitch, row.get(), rowBytes)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     }
-    if (contiguous && !GuestCopyOut_nid_no_patch(output, buffer.get(), rowBytes * outputHeight)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     return reportImage(header, downScale, outputWidth, outputHeight, imageInfo);
 }
 
@@ -334,7 +330,7 @@ std::int32_t writeImage(const Decoder::Jpeg::Header& header, std::span<const std
 
     if (target.pixelFormat == PIXEL_FORMAT_Y8) {
         const auto y8 = std::make_unique_for_overwrite<std::uint8_t[]>(pixelCount);
-        if (header.channels == 1) {
+        if (downScale == DOWN_SCALE_NONE || header.channels == 1) {
             if (!Decoder::Jpeg::DecodeInto(jpeg, downScale, Decoder::Jpeg::PixelFormat::Gray, {y8.get(), pixelCount}, 0,
                                            decodedWidth, decodedHeight, sourceChannels) ||
                 decodedWidth != outputWidth || decodedHeight != outputHeight) {

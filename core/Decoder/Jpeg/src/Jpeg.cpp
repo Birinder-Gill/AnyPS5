@@ -89,9 +89,9 @@ void toTurboFormat(PixelFormat format, int& pixelFormat, std::size_t& bytesPerPi
     throw std::invalid_argument("Jpeg: invalid pixel format");
 }
 
-bool decodeStbiFallback(std::span<const std::uint8_t> jpeg, PixelFormat format, std::span<std::uint8_t> output,
-                        std::uint32_t pitch, std::uint32_t& outWidth, std::uint32_t& outHeight,
-                        std::uint32_t& outSourceChannels) {
+bool decodeStbiInto(std::span<const std::uint8_t> jpeg, PixelFormat format, std::span<std::uint8_t> output,
+                    std::uint32_t pitch, std::uint32_t& outWidth, std::uint32_t& outHeight,
+                    std::uint32_t& outSourceChannels) {
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -229,25 +229,18 @@ bool DecodeInto(std::span<const std::uint8_t> jpeg, std::uint32_t denominator, P
         throw std::invalid_argument("Jpeg::DecodeScaled: the scale must be 1/1, 1/2, 1/4 or 1/8");
     }
     if (jpeg.empty() || jpeg.size() > INT_MAX) return false;
+    if (denominator == 1) return decodeStbiInto(jpeg, format, output, pitch, outWidth, outHeight, outSourceChannels);
 
     Handle handle(TJINIT_DECOMPRESS);
     int colorspace = 0;
     int width = 0;
     int height = 0;
-    if (!readTurboHeader(handle, jpeg, "Jpeg::DecodeScaled", colorspace, width, height)) {
-        if (denominator == 1) {
-            return decodeStbiFallback(jpeg, format, output, pitch, outWidth, outHeight, outSourceChannels);
-        }
-        return false;
-    }
+    if (!readTurboHeader(handle, jpeg, "Jpeg::DecodeScaled", colorspace, width, height)) return false;
     if (colorspace == TJCS_CMYK || colorspace == TJCS_YCCK) {
-        if (denominator != 1) {
-            throw std::runtime_error("Jpeg::DecodeScaled: scaled decoding of a CMYK or YCCK image is not implemented");
-        }
-        return decodeStbiFallback(jpeg, format, output, pitch, outWidth, outHeight, outSourceChannels);
+        throw std::runtime_error("Jpeg::DecodeScaled: scaled decoding of a CMYK or YCCK image is not implemented");
     }
     if (width <= 0 || height <= 0) return false;
-    if (denominator != 1 && tj3SetScalingFactor(handle, tjscalingfactor{1, static_cast<int>(denominator)}) < 0) {
+    if (tj3SetScalingFactor(handle, tjscalingfactor{1, static_cast<int>(denominator)}) < 0) {
         throw std::runtime_error("Jpeg::DecodeScaled: the decoder refused the scaling factor");
     }
 
@@ -339,30 +332,14 @@ std::optional<Header> ParseHeader(std::span<const std::uint8_t> jpeg) {
 std::optional<Image> Decode(std::span<const std::uint8_t> jpeg) {
     if (jpeg.empty() || jpeg.size() > INT_MAX) return std::nullopt;
 
-    Handle handle(TJINIT_DECOMPRESS);
-    int colorspace = 0;
     int width = 0;
     int height = 0;
-    if (readTurboHeader(handle, jpeg, "Jpeg::Decode", colorspace, width, height) &&
-        colorspace != TJCS_CMYK && colorspace != TJCS_YCCK) {
-        if (width <= 0 || height <= 0) return std::nullopt;
-        const std::uint32_t channels = colorspace == TJCS_GRAY ? 1 : 3;
-        Image image{static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), channels, {}};
-        image.pixels.resize(static_cast<std::size_t>(image.width) * image.height * channels);
-        if (tj3Decompress8(handle, jpeg.data(), jpeg.size(), image.pixels.data(), 0, channels == 1 ? TJPF_GRAY : TJPF_RGB) == 0) {
-            return image;
-        }
-        return std::nullopt;
-    }
-
-    int stbiWidth = 0;
-    int stbiHeight = 0;
-    int stbiChannels = 0;
+    int channels = 0;
     const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> decoded(
-        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &stbiWidth, &stbiHeight, &stbiChannels, 0), stbi_image_free);
+        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &width, &height, &channels, 0), stbi_image_free);
     if (!decoded) return std::nullopt;
 
-    Image image{static_cast<std::uint32_t>(stbiWidth), static_cast<std::uint32_t>(stbiHeight), static_cast<std::uint32_t>(stbiChannels), {}};
+    Image image{static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), static_cast<std::uint32_t>(channels), {}};
     image.pixels.assign(decoded.get(), decoded.get() + static_cast<std::size_t>(image.width) * image.height * image.channels);
     return image;
 }

@@ -4,9 +4,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#include "stb_image.h"
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -45,6 +52,31 @@ static FrameInfo ReadFrame(const std::vector<std::uint8_t>& jpeg) {
         offset += length;
     }
     std::abort();
+}
+
+static void RequireFullScaleMatchesStbi(const std::vector<std::uint8_t>& jpeg, std::uint32_t width,
+                                       std::uint32_t height, std::uint32_t channels) {
+    int stbiWidth = 0;
+    int stbiHeight = 0;
+    int stbiChannels = 0;
+    const std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> expected(
+        stbi_load_from_memory(jpeg.data(), static_cast<int>(jpeg.size()), &stbiWidth, &stbiHeight, &stbiChannels, 0),
+        stbi_image_free);
+    Require(expected && stbiWidth == static_cast<int>(width) && stbiHeight == static_cast<int>(height) &&
+            stbiChannels == static_cast<int>(channels));
+
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(width) * height * channels);
+    std::uint32_t decodedWidth = 0;
+    std::uint32_t decodedHeight = 0;
+    std::uint32_t decodedChannels = 0;
+    const auto format = channels == 1 ? Decoder::Jpeg::PixelFormat::Gray : Decoder::Jpeg::PixelFormat::Rgb;
+    Require(Decoder::Jpeg::DecodeInto(jpeg, 1, format, pixels, 0, decodedWidth, decodedHeight, decodedChannels));
+    Require(decodedWidth == width && decodedHeight == height && decodedChannels == channels);
+    Require(std::equal(pixels.begin(), pixels.end(), expected.get()));
+
+    const auto image = Decoder::Jpeg::Decode(jpeg);
+    Require(image && image->width == width && image->height == height && image->channels == channels);
+    Require(image->pixels == pixels);
 }
 
 int main() {
@@ -170,6 +202,21 @@ int main() {
         Require(scaled->width == Decoder::Jpeg::ScaledDimension(31, denominator) && scaled->height == Decoder::Jpeg::ScaledDimension(23, denominator));
         Require(boxError(odd, 31, 23, 3, *scaled, denominator) < 8);
     }
+
+    auto jpeg422 = Decoder::Jpeg::Encode(odd, 31, 23, 3, 90, Decoder::Jpeg::Sampling::Yuv422);
+    RequireFullScaleMatchesStbi(jpeg422, 31, 23, 3);
+    Require(IsJpeg(jpeg422));
+    jpeg422.resize(jpeg422.size() - 2);
+    RequireFullScaleMatchesStbi(jpeg422, 31, 23, 3);
+
+    std::vector<std::uint8_t> grayTexture(width * height);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            grayTexture[y * width + x] = static_cast<std::uint8_t>(x * 29 + y * 43 + x * y * 7);
+        }
+    }
+    const auto grayTextureJpeg = Decoder::Jpeg::Encode(grayTexture, width, height, 1, 90);
+    RequireFullScaleMatchesStbi(grayTextureJpeg, width, height, 1);
 
     Require(!Decoder::Jpeg::DecodeScaled({}, 2).has_value());
     Require(!Decoder::Jpeg::DecodeScaled(garbage, 2).has_value());
