@@ -151,7 +151,6 @@ inline std::uint16_t ComputeKeepBits(std::uint32_t c) {
     constexpr std::uint16_t kBitThai = 1u << 12;
     constexpr std::uint16_t kBitHighBit = 1u << 13;
     constexpr std::uint16_t kBitType4 = 1u << 14;
-    constexpr std::uint16_t kBitVietnameseText = 1u << 15;
     std::uint16_t bits = 0;
     if (c < 0x7fu) bits |= kBitAscii;
     if (c < 0x17fu) bits |= kBitLimit17F;
@@ -168,8 +167,6 @@ inline std::uint16_t ComputeKeepBits(std::uint32_t c) {
     if ((c & 0xff80u) == 0xe00u) bits |= kBitThai;
     if ((c & 0xfffcu) == 0x218u) bits |= kBitHighBit;
     if (static_cast<std::uint16_t>(c - 0x30u) <= 9u || In(kNumberSeparators, c)) bits |= kBitType4;
-    if ((static_cast<std::uint16_t>(c - 0x300u) >= 0x24u && (c & 0xff00u) != 0x1e00u) ||
-        In(kVietnameseLetters, c)) bits |= kBitVietnameseText;
     return bits;
 }
 
@@ -200,12 +197,11 @@ inline std::uint16_t BuildFilterMask(std::uint32_t type, std::uint64_t mask, std
     constexpr std::uint16_t kBitThai = 1u << 12;
     constexpr std::uint16_t kBitHighBit = 1u << 13;
     constexpr std::uint16_t kBitType4 = 1u << 14;
-    constexpr std::uint16_t kBitVietnameseText = 1u << 15;
     if (type == 4u) return kBitType4;
     if (type == 1u || type == 3u || type == 0x102u) return kBitAscii;
     if (type == 0x100u) {
         std::uint16_t active = kBitLimit17F;
-        if ((mask & kClassVietnamese) != 0) active |= kBitVietnameseText;
+        if ((mask & kClassVietnamese) != 0) active |= kBitAbsent1;
         if (HighBitSet(mask)) active |= kBitHighBit;
         return active;
     }
