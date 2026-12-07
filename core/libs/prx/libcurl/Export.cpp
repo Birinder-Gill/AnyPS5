@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
@@ -38,21 +39,32 @@
 #define CURL_ARGS_END() va_end(args)
 #endif
 
-static char RawUpper(char value) {
-    return value >= 'a' && value <= 'z' ? static_cast<char>('A' + value - 'a') : value;
-}
+constexpr std::array<unsigned char, 256> AsciiUpperTable = [] {
+    std::array<unsigned char, 256> table{};
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        table[i] = (i >= 'a' && i <= 'z') ? static_cast<unsigned char>('A' + (i - 'a')) : static_cast<unsigned char>(i);
+    }
+    return table;
+}();
 
 class GuestText {
 public:
     explicit GuestText(const char* source) : source(source) {}
 
-    char Peek(const char* caller) {
+    void Ensure(const char* caller) {
         if (position == size) Fill(caller);
-        return chunk[position];
     }
 
-    void Advance() {
-        ++position;
+    std::size_t Remaining() const {
+        return size - position;
+    }
+
+    const unsigned char* Current() const {
+        return chunk + position;
+    }
+
+    void Consume(std::size_t count) {
+        position += count;
     }
 
 private:
@@ -60,9 +72,9 @@ private:
         constexpr std::uintptr_t pageSize = 4096;
         consumed += size;
         const auto address = reinterpret_cast<std::uintptr_t>(source) + consumed;
-        const std::size_t count = (std::min)(chunk.size(), static_cast<std::size_t>(pageSize - address % pageSize));
+        const std::size_t count = (std::min)(sizeof(chunk), static_cast<std::size_t>(pageSize - address % pageSize));
         const int savedErrno = errno;
-        const bool copied = GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const char*>(address), count);
+        const bool copied = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const char*>(address), count);
         errno = savedErrno;
         if (!copied) throw std::runtime_error(caller);
         size = count;
@@ -70,7 +82,7 @@ private:
     }
 
     const char* source;
-    std::array<char, 256> chunk{};
+    unsigned char chunk[256];
     std::size_t size = 0;
     std::size_t position = 0;
     std::size_t consumed = 0;
@@ -240,6 +252,77 @@ struct EasyContext {
 
 std::mutex contextMutex;
 std::unordered_map<CURL*, std::shared_ptr<EasyContext>> easies;
+std::atomic<std::uint64_t> easyEpoch{1};
+
+struct EasyCache {
+    std::uint64_t epoch = 0;
+    CURL* handle = nullptr;
+    EasyContext* context = nullptr;
+};
+
+thread_local EasyCache easyCache;
+
+void CacheEasy(CURL* easy, EasyContext* context, std::uint64_t epoch) {
+    easyCache = {epoch, easy, context};
+}
+
+struct EasyOptionTable {
+    static constexpr std::size_t Buckets = 5;
+    static constexpr std::size_t BucketStride = 512;
+    std::array<const curl_easyoption*, Buckets * BucketStride> canonicalFlat{};
+    std::array<const curl_easyoption*, Buckets * BucketStride> anyFlat{};
+    std::unordered_map<std::int32_t, const curl_easyoption*> canonicalOverflow;
+    std::unordered_map<std::int32_t, const curl_easyoption*> anyOverflow;
+};
+
+EasyOptionTable BuildEasyOptionTable() {
+    EasyOptionTable table;
+    for (const auto* opt = ::curl_easy_option_next(nullptr); opt != nullptr; opt = ::curl_easy_option_next(opt)) {
+        const auto id = static_cast<std::int32_t>(opt->id);
+        const std::int32_t bucket = id / 10000;
+        const std::int32_t offset = id % 10000;
+        const bool inFlat = id >= 0 && bucket >= 0 && static_cast<std::size_t>(bucket) < EasyOptionTable::Buckets &&
+                            offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride;
+        if (inFlat) {
+            const std::size_t flatIndex = static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset);
+            if (!table.anyFlat[flatIndex]) table.anyFlat[flatIndex] = opt;
+            if ((opt->flags & CURLOT_FLAG_ALIAS) == 0 && !table.canonicalFlat[flatIndex]) table.canonicalFlat[flatIndex] = opt;
+        } else {
+            table.anyOverflow.try_emplace(id, opt);
+            if ((opt->flags & CURLOT_FLAG_ALIAS) == 0) table.canonicalOverflow.try_emplace(id, opt);
+        }
+    }
+    return table;
+}
+
+const EasyOptionTable& GetEasyOptionTable() {
+    static const EasyOptionTable table = BuildEasyOptionTable();
+    return table;
+}
+
+const curl_easyoption* LookupCanonicalEasyOption(std::int32_t id) {
+    const auto& table = GetEasyOptionTable();
+    const std::int32_t bucket = id / 10000;
+    const std::int32_t offset = id % 10000;
+    if (id >= 0 && bucket >= 0 && static_cast<std::size_t>(bucket) < EasyOptionTable::Buckets &&
+        offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride) {
+        return table.canonicalFlat[static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset)];
+    }
+    const auto found = table.canonicalOverflow.find(id);
+    return found == table.canonicalOverflow.end() ? nullptr : found->second;
+}
+
+bool HasEasyOption(CURLoption option) {
+    const auto id = static_cast<std::int32_t>(option);
+    const auto& table = GetEasyOptionTable();
+    const std::int32_t bucket = id / 10000;
+    const std::int32_t offset = id % 10000;
+    if (id >= 0 && bucket >= 0 && static_cast<std::size_t>(bucket) < EasyOptionTable::Buckets &&
+        offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride) {
+        return table.anyFlat[static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset)] != nullptr;
+    }
+    return table.anyOverflow.contains(id);
+}
 
 template<class T>
 struct GuestFunction;
@@ -311,6 +394,18 @@ std::shared_ptr<EasyContext> FindEasy(CURL* easy) {
     std::lock_guard lock(contextMutex);
     const auto found = easies.find(easy);
     return found == easies.end() ? nullptr : found->second;
+}
+
+EasyContext* FindEasyRaw(CURL* easy) {
+    const auto epoch = easyEpoch.load(std::memory_order_acquire);
+    if (easyCache.handle == easy && easyCache.epoch == epoch) return easyCache.context;
+    std::lock_guard lock(contextMutex);
+    const auto lockedEpoch = easyEpoch.load(std::memory_order_relaxed);
+    const auto found = easies.find(easy);
+    if (found == easies.end()) return nullptr;
+    auto* raw = found->second.get();
+    CacheEasy(easy, raw, lockedEpoch);
+    return raw;
 }
 
 struct MimeCallback {
@@ -995,18 +1090,23 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
     }
     if (!source) return CURL_PUSH_DENY;
     std::shared_ptr<EasyContext> copy;
+    std::uint64_t epoch = 0;
     try {
         copy = std::make_shared<EasyContext>(*source);
         {
             std::lock_guard lock(contextMutex);
             easies.insert_or_assign(easy, copy);
+            epoch = easyEpoch.load(std::memory_order_relaxed);
         }
+        CacheEasy(easy, copy.get(), epoch);
         CopyEasyMime(parent, easy);
         RebindEasy(easy, copy.get());
     } catch (const std::exception&) {
         ForgetEasyMime(easy);
         std::lock_guard lock(contextMutex);
         easies.erase(easy);
+        easyEpoch.fetch_add(1, std::memory_order_release);
+        if (easyCache.handle == easy) easyCache = {};
         return CURL_PUSH_DENY;
     }
     using Function = int (APS5_VABI*)(CURL*, CURL*, size_t, struct curl_pushheaders*, void*);
@@ -1015,6 +1115,8 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
         ForgetEasyMime(easy);
         std::lock_guard lock(contextMutex);
         easies.erase(easy);
+        easyEpoch.fetch_add(1, std::memory_order_release);
+        if (easyCache.handle == easy) easyCache = {};
     }
     return result;
 }
@@ -1287,8 +1389,8 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     case CURLOPT_SSL_CTX_DATA: throw std::invalid_argument("CURLOPT_SSL_CTX_DATA");
     default: break;
     }
-    if (!::curl_easy_option_by_id(option)) return ::curl_easy_setopt(handle, option);
-    auto context = FindEasy(handle);
+    if (!HasEasyOption(option)) return ::curl_easy_setopt(handle, option);
+    auto* context = FindEasyRaw(handle);
     if (!context) throw std::invalid_argument("curl_easy_setopt: unknown easy handle");
     CURL_ARGS_START(guestOption);
     CURLcode result;
@@ -1301,7 +1403,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     case 3: result = ::curl_easy_setopt(handle, option, CURL_ARG(curl_off_t)); break;
     case 1:
     case 2:
-    case 4: result = SetEasyPointer(handle, option, CURL_ARG(void*), context.get()); break;
+    case 4: result = SetEasyPointer(handle, option, CURL_ARG(void*), context); break;
     default: result = CURLE_UNKNOWN_OPTION; break;
     }
     CURL_ARGS_END();
@@ -1342,6 +1444,8 @@ void APS5_VABI curl_easy_cleanup_nid_postfix(CURL* handle) {
     ForgetEasyMime(handle);
     std::lock_guard lock(contextMutex);
     easies.erase(handle);
+    easyEpoch.fetch_add(1, std::memory_order_release);
+    if (easyCache.handle == handle) easyCache = {};
 }
 
 std::int32_t APS5_VABI curl_mime_name_nid_postfix(curl_mimepart* part, const char* name) {
@@ -1359,14 +1463,17 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     auto* easy = ::curl_easy_duphandle(handle);
     if (!easy) return nullptr;
     std::shared_ptr<EasyContext> context;
+    std::uint64_t epoch = 0;
     try {
         context = std::make_shared<EasyContext>(*source);
         std::lock_guard lock(contextMutex);
         easies.insert_or_assign(easy, context);
+        epoch = easyEpoch.load(std::memory_order_relaxed);
     } catch (const std::bad_alloc&) {
         ::curl_easy_cleanup(easy);
         return nullptr;
     }
+    CacheEasy(easy, context.get(), epoch);
     CopyEasyMime(handle, easy);
     RebindEasy(easy, context.get());
     return easy;
@@ -1404,12 +1511,12 @@ std::int32_t APS5_VABI curl_mime_type_nid_postfix(curl_mimepart* part, const cha
 
 
 void APS5_VABI curl_easy_reset_nid_postfix(CURL* handle) {
-    auto context = FindEasy(handle);
+    auto* context = FindEasyRaw(handle);
     if (!context) throw std::invalid_argument("curl_easy_reset: unknown easy handle");
     ::curl_easy_reset(handle);
     ForgetEasyMime(handle);
     *context = EasyContext{};
-    BindEasy(handle, context.get());
+    BindEasy(handle, context);
 }
 
 CURL* APS5_VABI curl_easy_init_nid_postfix() {
@@ -1420,14 +1527,17 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
     auto* easy = ::curl_easy_init();
     if (!easy) return nullptr;
     std::shared_ptr<EasyContext> context;
+    std::uint64_t epoch = 0;
     try {
         context = std::make_shared<EasyContext>();
         std::lock_guard lock(contextMutex);
         easies.insert_or_assign(easy, context);
+        epoch = easyEpoch.load(std::memory_order_relaxed);
     } catch (const std::bad_alloc&) {
         ::curl_easy_cleanup(easy);
         return nullptr;
     }
+    CacheEasy(easy, context.get(), epoch);
     BindEasy(easy, context.get());
     return easy;
 }
@@ -1654,12 +1764,7 @@ curl_mime* APS5_VABI curl_mime_init_nid_postfix(CURL* easy) {
 }
 
 const struct guest_curl_easyoption* APS5_VABI curl_easy_option_by_id_nid_postfix(std::int32_t guestId) {
-    for (const auto* opt = ::curl_easy_option_next(nullptr); opt != nullptr; opt = ::curl_easy_option_next(opt)) {
-        if (static_cast<std::int32_t>(opt->id) == guestId && (opt->flags & CURLOT_FLAG_ALIAS) == 0) {
-            return reinterpret_cast<const guest_curl_easyoption*>(opt);
-        }
-    }
-    return nullptr;
+    return reinterpret_cast<const guest_curl_easyoption*>(LookupCanonicalEasyOption(guestId));
 }
 
 std::int32_t APS5_VABI curl_mime_subparts_nid_postfix(curl_mimepart* part, curl_mime* subparts) {
@@ -1773,11 +1878,23 @@ int APS5_VABI curl_strequal(const char* first, const char* second) {
     if (!first || !second) throw std::runtime_error(__func__);
     GuestText left(first);
     GuestText right(second);
-    while (left.Peek(__func__) && right.Peek(__func__) && RawUpper(left.Peek(__func__)) == RawUpper(right.Peek(__func__))) {
-        left.Advance();
-        right.Advance();
+    for (;;) {
+        left.Ensure(__func__);
+        right.Ensure(__func__);
+        const std::size_t step = (std::min)(left.Remaining(), right.Remaining());
+        const unsigned char* leftPtr = left.Current();
+        const unsigned char* rightPtr = right.Current();
+        for (std::size_t i = 0; i < step; ++i) {
+            const unsigned char a = leftPtr[i];
+            const unsigned char b = rightPtr[i];
+            const unsigned char ua = AsciiUpperTable[a];
+            const unsigned char ub = AsciiUpperTable[b];
+            if (ua != ub) return 0;
+            if (a == 0) return 1;
+        }
+        left.Consume(step);
+        right.Consume(step);
     }
-    return RawUpper(left.Peek(__func__)) == RawUpper(right.Peek(__func__));
 }
 
 CurlSlist* APS5_VABI curl_slist_append(CurlSlist* list, const char* string) {
@@ -1787,15 +1904,28 @@ CurlSlist* APS5_VABI curl_slist_append(CurlSlist* list, const char* string) {
 
 int APS5_VABI curl_strnequal(const char* first, const char* second, size_t max) {
     if (!first || !second) throw std::runtime_error(__func__);
+    if (max == 0) return 1;
     GuestText left(first);
     GuestText right(second);
-    while (max && left.Peek(__func__) && right.Peek(__func__) && RawUpper(left.Peek(__func__)) == RawUpper(right.Peek(__func__))) {
-        --max;
-        left.Advance();
-        right.Advance();
+    while (max != 0) {
+        left.Ensure(__func__);
+        right.Ensure(__func__);
+        const std::size_t step = (std::min)(max, (std::min)(left.Remaining(), right.Remaining()));
+        const unsigned char* leftPtr = left.Current();
+        const unsigned char* rightPtr = right.Current();
+        for (std::size_t i = 0; i < step; ++i) {
+            const unsigned char a = leftPtr[i];
+            const unsigned char b = rightPtr[i];
+            const unsigned char ua = AsciiUpperTable[a];
+            const unsigned char ub = AsciiUpperTable[b];
+            if (ua != ub) return 0;
+            if (a == 0) return 1;
+        }
+        left.Consume(step);
+        right.Consume(step);
+        max -= step;
     }
-    if (max == 0) return 1;
-    return RawUpper(left.Peek(__func__)) == RawUpper(right.Peek(__func__));
+    return 1;
 }
 
 char* APS5_VABI curl_unescape(const char* string, int length) {
