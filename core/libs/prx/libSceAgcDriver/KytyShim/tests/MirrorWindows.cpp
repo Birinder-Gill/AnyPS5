@@ -1984,7 +1984,7 @@ const char* CheckZeroPagesReadable() {
 	const char* failure = nullptr;
 	const bool direct = MapWindowsDirectFixture(Address, Bytes, physical);
 	void* zero = reinterpret_cast<void*>(Address + Bytes);
-	const bool zero_mapped = direct && DoMapZero(&zero, Bytes, 0x10, 0x10) == 0 && reinterpret_cast<uint64_t>(zero) == Address + Bytes;
+	const bool zero_mapped = direct && DoMapZero_nid_no_patch(&zero, Bytes, 0x10, 0x10) == 0 && reinterpret_cast<uint64_t>(zero) == Address + Bytes;
 	if (direct) *reinterpret_cast<uint64_t*>(Address) = Value;
 	if (!direct || !zero_mapped) {
 		failure = "could not map the direct and zero page fixture";

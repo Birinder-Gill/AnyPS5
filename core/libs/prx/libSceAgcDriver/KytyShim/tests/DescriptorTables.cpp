@@ -809,7 +809,7 @@ void CheckFixedTableMetadataBacking(GraphicContext& graphics, uint64_t address, 
 
 #ifdef _WIN32
 	void* zero_metadata = reinterpret_cast<void*>(metadata);
-	if (DoMapZero(&zero_metadata, Page, 0x10, 0x10) != 0 || reinterpret_cast<uint64_t>(zero_metadata) != metadata) {
+	if (DoMapZero_nid_no_patch(&zero_metadata, Page, 0x10, 0x10) != 0 || reinterpret_cast<uint64_t>(zero_metadata) != metadata) {
 		Check(false, "map DCC metadata as zero pages");
 		return;
 	}
