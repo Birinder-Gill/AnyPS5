@@ -98,6 +98,7 @@ public:
 		record->kind = RecordKind::Command;
 		::new (const_cast<void*>(record->Payload())) Callable(std::forward<F>(function));
 		m_commands++;
+		m_last_memory_barrier = nullptr;
 	}
 
 	template <typename F>
@@ -117,6 +118,32 @@ public:
 		record->kind = RecordKind::Command;
 		::new (const_cast<void*>(record->Payload())) Callable(std::forward<F>(function));
 		m_commands++;
+		m_last_memory_barrier = nullptr;
+	}
+
+	bool TryCoalesceMemoryBarrier2(const vk::MemoryBarrier2& barrier) noexcept {
+		if (m_last_memory_barrier == nullptr) {
+			return false;
+		}
+		m_last_memory_barrier->srcStageMask |= barrier.srcStageMask;
+		m_last_memory_barrier->srcAccessMask |= barrier.srcAccessMask;
+		m_last_memory_barrier->dstStageMask |= barrier.dstStageMask;
+		m_last_memory_barrier->dstAccessMask |= barrier.dstAccessMask;
+		return true;
+	}
+
+	void RecordMemoryBarrier2(const vk::MemoryBarrier2& barrier) {
+		if (TryCoalesceMemoryBarrier2(barrier)) {
+			return;
+		}
+		Reserve(RoundUp(sizeof(vk::DependencyInfo)) + RoundUp(sizeof(vk::MemoryBarrier2)) + 128);
+		vk::DependencyInfo dependency {};
+		auto*              barrier_copy = CopyUnchecked(&barrier, 1);
+		dependency.memoryBarrierCount   = 1;
+		dependency.pMemoryBarriers      = barrier_copy;
+		const vk::DependencyInfo* info  = CopyUnchecked(&dependency, 1);
+		RecordUnchecked([=](vk::CommandBuffer c) { c.pipelineBarrier2(info); });
+		m_last_memory_barrier = barrier_copy;
 	}
 
 	template <typename T>
@@ -127,6 +154,7 @@ public:
 		record->fn            = nullptr;
 		record->size          = static_cast<uint32_t>(size);
 		record->kind          = kind;
+		m_last_memory_barrier = nullptr;
 		return ::new (const_cast<void*>(record->Payload())) T {};
 	}
 
@@ -177,7 +205,8 @@ private:
 
 	CommandChunkQueue*                  m_output = nullptr;
 	std::vector<std::unique_ptr<Chunk>> m_chunks;
-	Chunk*                              m_current = nullptr;
+	Chunk*                              m_current             = nullptr;
+	vk::MemoryBarrier2*                 m_last_memory_barrier = nullptr;
 	std::vector<std::unique_ptr<Chunk>> m_free;
 	uint64_t                            m_commands = 0;
 };
