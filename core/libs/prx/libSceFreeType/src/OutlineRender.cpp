@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -9,7 +10,6 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <vector>
 
 using namespace FreeType;
 
@@ -52,12 +52,12 @@ extern "C" {
 int APS5_VABI FT_Outline_Render_nid_postfix(GuestLibrary* library, GuestOutline* outline, GuestRasterParams* params) {
     FT_Library host = library ? library->host : nullptr;
     if (!library || !outline) return FT_Outline_Render(host, nullptr, nullptr);
-    std::vector<FT_Vector> points;
-    points.reserve(outline->n_points);
+    SmallBuffer<FT_Vector, 128> points;
+    points.ResizeUninitialized(outline->n_points);
     for (std::size_t index = 0; index < outline->n_points; ++index) {
-        points.push_back({HostCoordinate(outline->points[index].x), HostCoordinate(outline->points[index].y)});
+        points[index] = {HostCoordinate(outline->points[index].x), HostCoordinate(outline->points[index].y)};
     }
-    FT_Outline native{outline->n_contours, outline->n_points, points.data(), outline->tags, outline->contours, outline->flags};
+    FT_Outline native{outline->n_contours, outline->n_points, points.Data(), outline->tags, outline->contours, outline->flags};
     if (!params) return FT_Outline_Render(host, &native, nullptr);
     if (params->blackSpans || params->bitTest || params->bitSet) {
         throw std::runtime_error("FT_Outline_Render: black spans and bit callbacks are not implemented");
