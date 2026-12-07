@@ -1123,7 +1123,7 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 			allocation.priority       = m_graphics.memory_priority_ext_enabled ? 0.1f : 0.0f;
 			result = vmaAllocateMemory(chunk.allocator, &host, &allocation, &chunk.allocation, &info);
 		}
-		if (result != VK_SUCCESS) {
+		if (result != VK_SUCCESS && m_live_slots == 0) {
 			allocation.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 			allocation.priority       = m_graphics.memory_priority_ext_enabled ? 0.5f : 0.0f;
 			result = vmaAllocateMemory(chunk.allocator, &requirements, &allocation, &chunk.allocation, &info);
