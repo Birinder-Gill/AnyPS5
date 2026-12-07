@@ -116,8 +116,8 @@ bool isModuleLoadedLocked(const std::uint32_t id) {
 void incrementLoadCountLocked(const std::uint32_t id) {
     if (auto* slot = findLoadSlot(id)) {
         const std::int32_t prev = slot->load(std::memory_order_relaxed);
-        slot->store(prev + 1, std::memory_order_release);
         if (prev == 0) gLoadedIds.push_back(id);
+        slot->store(prev + 1, std::memory_order_release);
         return;
     }
     std::int32_t& count = gExtraLoadCount[id];
