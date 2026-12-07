@@ -631,7 +631,9 @@ bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
     if (!face) return false;
     const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(glyph.glyph.scale_x * 64.0f));
     const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(glyph.glyph.base_scale * 64.0f));
-    if (SetStateFaceCharSize(*state, face, charW, charH, 72, 72) != 0) return false;
+    FT_F26Dot6 usedW = charW;
+    FT_F26Dot6 usedH = charH;
+    if (SetStateFaceCharSize(*state, face, charW, charH, 72, 72, &usedW, &usedH) != 0 || usedW != charW || usedH != charH) return false;
     FT_Set_Transform(face, nullptr, nullptr);
     if (FT_Load_Glyph(face, glyphIndex, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return false;
     const FT_GlyphSlot slot = face->glyph;
