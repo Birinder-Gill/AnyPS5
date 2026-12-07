@@ -120,11 +120,97 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
 
     std::vector<TlsAccess> accesses;
     std::vector<GsTrap> gsTraps;
-    std::vector<std::uint32_t> branchTargets;
     std::set<Domain::VirtualAddress> entryRoots;
     const auto instructions = Relinker::CodeInstructionCollector().Collect(source, headers, [&](auto completed, auto total) { report(7000 * completed / total); }, &entryRoots, message, functionSymbolRoots);
     std::uint64_t scanned = 0;
 
+    bool hasExecSpan = false;
+    std::uint32_t minExecRva = std::numeric_limits<std::uint32_t>::max();
+    std::uint32_t maxExecRva = 0;
+    for (const auto& header : headers) {
+        if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize > 0) {
+            try {
+                const auto startRva = image.GetRva(header.MappedAddress, 1);
+                const auto endRva = image.GetRva(header.MappedAddress + header.FileSize - 1, 1);
+                minExecRva = std::min(minExecRva, startRva);
+                maxExecRva = std::max(maxExecRva, endRva + 1);
+                hasExecSpan = true;
+            } catch (const Domain::RelinkerException&) {
+            }
+        }
+    }
+
+    constexpr std::uint64_t kMaxBranchBitsetSpan = 128ull * 1024 * 1024;
+    const std::uint64_t execSpan = hasExecSpan && maxExecRva >= minExecRva ? static_cast<std::uint64_t>(maxExecRva - minExecRva) + 32 : 0;
+    const bool useBranchBitset = hasExecSpan && execSpan > 0 && execSpan <= kMaxBranchBitsetSpan;
+    std::vector<std::uint64_t> branchTargetBits(useBranchBitset ? static_cast<std::size_t>((execSpan + 63) / 64) : 0, 0);
+    std::vector<std::uint32_t> overflowBranchTargets;
+    bool overflowSorted = false;
+
+    const auto recordBranchTarget = [&](const std::uint32_t target) {
+        if (useBranchBitset && target >= minExecRva && static_cast<std::uint64_t>(target - minExecRva) < execSpan) {
+            const auto bitIndex = static_cast<std::size_t>(target - minExecRva);
+            branchTargetBits[bitIndex >> 6] |= std::uint64_t{1} << (bitIndex & 63);
+            return;
+        }
+        overflowBranchTargets.push_back(target);
+    };
+
+    const auto findInteriorBranchTarget = [&](const std::uint32_t rva, const std::size_t length) -> std::optional<std::uint32_t> {
+        if (length <= 1)
+            return std::nullopt;
+        const auto begin = static_cast<std::uint64_t>(rva) + 1;
+        const auto end = static_cast<std::uint64_t>(rva) + length;
+        std::optional<std::uint32_t> found;
+        if (useBranchBitset) {
+            const auto bitmapBegin = std::max<std::uint64_t>(begin, minExecRva);
+            const auto bitmapEnd = std::min(end, minExecRva + execSpan);
+            for (auto address = bitmapBegin; address < bitmapEnd; ++address) {
+                const auto bit = static_cast<std::size_t>(address - minExecRva);
+                if ((branchTargetBits[bit >> 6] & (std::uint64_t{1} << (bit & 63))) != 0) {
+                    found = static_cast<std::uint32_t>(address);
+                    break;
+                }
+            }
+        }
+        if (overflowBranchTargets.empty() || (useBranchBitset && begin >= minExecRva && end <= minExecRva + execSpan))
+            return found;
+        if (!overflowSorted) {
+            std::sort(overflowBranchTargets.begin(), overflowBranchTargets.end());
+            overflowBranchTargets.erase(std::unique(overflowBranchTargets.begin(), overflowBranchTargets.end()), overflowBranchTargets.end());
+            overflowSorted = true;
+        }
+        const auto target = std::upper_bound(overflowBranchTargets.begin(), overflowBranchTargets.end(), rva);
+        if (target != overflowBranchTargets.end() && *target < end && (!found || *target < *found))
+            return *target;
+        return found;
+    };
+
+    const auto needsFullDecode = [](const std::uint8_t* ptr, const std::size_t remaining) {
+        std::size_t pos = 0;
+        while (pos < remaining && pos < 15) {
+            const std::uint8_t b = ptr[pos];
+            if (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 || b == 0x65)
+                return true;
+            if (b == 0x66 || b == 0x67 || b == 0xf0 || b == 0xf2 || b == 0xf3 || (b >= 0x40 && b <= 0x4f)) {
+                ++pos;
+                continue;
+            }
+            if ((b >= 0x70 && b <= 0x7f) || (b >= 0xe0 && b <= 0xe3) || b == 0xe8 || b == 0xe9 || b == 0xeb)
+                return true;
+            if (b == 0x0f) {
+                if (pos + 1 >= remaining)
+                    return true;
+                const std::uint8_t b2 = ptr[pos + 1];
+                return b2 >= 0x80 && b2 <= 0x8f;
+            }
+            return false;
+        }
+        return true;
+    };
+
+    const auto instrTotal = std::max<std::size_t>(instructions.size(), 1);
+    const bool hasProgress = static_cast<bool>(progress);
     for (const auto& header : headers) {
         if (header.Type == 7) {
             if (tls != nullptr)
@@ -133,14 +219,29 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
         }
         if (header.Type != 1 || (header.Flags & 1) == 0)
             continue;
+        std::optional<std::uint32_t> fastBaseRva;
+        if (header.FileSize > 0) {
+            try {
+                fastBaseRva = image.GetRva(header.MappedAddress, header.FileSize);
+            } catch (const Domain::RelinkerException&) {
+            }
+        }
         std::uint64_t decodedEnd = 0;
         for (auto instruction = std::lower_bound(instructions.begin(), instructions.end(), header.MappedAddress); instruction != instructions.end() && *instruction - header.MappedAddress < header.FileSize; ++instruction) {
-            if (scanned % 4096 == 0) report(7000 + 2000 * scanned / std::max<std::size_t>(instructions.size(), 1));
+            if (hasProgress && scanned % 4096 == 0) report(7000 + 2000 * scanned / instrTotal);
             ++scanned;
             const auto offset = *instruction - header.MappedAddress;
             const auto* bytes = source.data() + header.Offset + offset;
-            const auto info = decoder.DecodeInstruction(bytes, header.FileSize - offset);
-            const auto rva = image.GetRva(header.MappedAddress + offset, info.Length);
+            const auto remaining = static_cast<std::size_t>(header.FileSize - offset);
+            if (!needsFullDecode(bytes, remaining)) {
+                const auto length = decoder.Decode(bytes, remaining);
+                if (!fastBaseRva)
+                    static_cast<void>(image.GetRva(header.MappedAddress + offset, length));
+                decodedEnd = std::max(decodedEnd, *instruction + length);
+                continue;
+            }
+            const auto info = decoder.DecodeInstruction(bytes, remaining);
+            const auto rva = fastBaseRva ? CheckedRva(*fastBaseRva + offset) : image.GetRva(header.MappedAddress + offset, info.Length);
             const bool insidePrevious = *instruction < decodedEnd;
             decodedEnd = std::max(decodedEnd, *instruction + info.Length);
             const auto checkProtectedEntry = [&](const std::size_t length) {
@@ -152,7 +253,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
             if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
                 const auto target = static_cast<std::int64_t>(rva) + static_cast<std::int64_t>(info.Length) + info.BranchDisp;
                 if (target >= 0 && target <= std::numeric_limits<std::uint32_t>::max())
-                    branchTargets.push_back(static_cast<std::uint32_t>(target));
+                    recordBranchTarget(static_cast<std::uint32_t>(target));
             }
 
             if (info.SegmentPrefix == 0x65 && !insidePrevious) {
@@ -230,11 +331,8 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
     }
 
     report(9000);
-    std::sort(branchTargets.begin(), branchTargets.end());
-    branchTargets.erase(std::unique(branchTargets.begin(), branchTargets.end()), branchTargets.end());
     for (const auto& [rva, length, entry] : gsTraps) {
-        const auto target = std::upper_bound(branchTargets.begin(), branchTargets.end(), rva);
-        if (target != branchTargets.end() && *target < rva + length)
+        if (const auto target = findInteriorBranchTarget(rva, length))
             throw Domain::RelinkerException("Branch enters a guest GS instruction", *target);
         if (entry)
             throw Domain::RelinkerException("GS trap would overwrite an executable entry point", *entry);
@@ -295,8 +393,7 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
     for (const auto& access : accesses) {
         if (patched % 256 == 0) report(9000 + 900 * patched / accesses.size());
         ++patched;
-        const auto target = std::upper_bound(branchTargets.begin(), branchTargets.end(), access.Rva);
-        if (target != branchTargets.end() && *target < access.Rva + access.Length)
+        if (const auto target = findInteriorBranchTarget(access.Rva, access.Length))
             throw Domain::RelinkerException("Branch enters a guest TLS instruction", *target);
         patchAccess(sections, access, code.GetRva());
         code.Emit({0x48, 0x8d, 0x64, 0x24, 0x80});

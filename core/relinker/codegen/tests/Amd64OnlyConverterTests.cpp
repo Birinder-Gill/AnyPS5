@@ -151,6 +151,11 @@ void decoderLengths() {
         require(decoder.Decode(padded.data(), padded.size()) == instruction.size(), "AMD-only or repaired two-byte opcode was decoded with the wrong length");
     }
     requireFailure([&] { const Bytes bare = {0x0F, 0x78, 0xC3, 0x08, 0x28}; (void)decoder.Decode(bare.data(), bare.size()); }, "0F 78 without an SSE4a prefix was accepted");
+    const Bytes xopGroup = {0x8F, 0xE9, 0x78, 0xF6, 0xC0, 0x44, 0x90};
+    require(decoder.Decode(xopGroup.data(), xopGroup.size()) == 6 &&
+            decoder.DecodeInstruction(xopGroup.data(), xopGroup.size()).Length == 6,
+            "The XOP group opcode changed length");
+    requireFailure([&] { (void)decoder.Decode(xopGroup.data(), 5); }, "A truncated XOP group opcode was accepted");
     const Bytes strayRex = {0x48, 0x64, 0x8B, 0x00, 0x90};
     const auto stray = decoder.DecodeInstruction(strayRex.data(), strayRex.size());
     require(stray.Length == 4 && stray.OpcodeOffset == 2 && stray.RexPrefix == 0 && stray.SegmentPrefix == 0x64, "A REX before a legacy prefix was kept");

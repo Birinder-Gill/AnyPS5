@@ -267,12 +267,13 @@ public:
     std::vector<NidReference> Filter(const std::vector<NidReference>& nidRefs, const std::vector<std::uint8_t>& elfBytes, const std::vector<std::uint8_t>& textSection, VirtualAddress textVAddr, const std::vector<VirtualAddress>&) override {
         const StrictImage image(elfBytes);
         const auto input = image.Build(nidRefs, textSection, textVAddr);
-        const auto analysis = UnusedNidFilter::AnalyzeStrictReachability(input);
+        const auto analysis = UnusedNidFilter::AnalyzeStrictReachability(input, false);
         std::vector<NidReference> result;
+        result.reserve(nidRefs.size());
         for (const auto& reference : nidRefs) {
             if (analysis.ImportSlots.contains(reference.RelocationAddress)) result.push_back(reference);
         }
-        { std::ostringstream message; message << "Strict reachability: " << analysis.Instructions.size() << " instructions; conservative indirect transfers=" << analysis.IndirectTransfers << "\n"; progress.Message(message.str()); }
+        { std::ostringstream message; message << "Strict reachability: " << analysis.InstructionCount << " instructions; conservative indirect transfers=" << analysis.IndirectTransfers << "\n"; progress.Message(message.str()); }
         { std::ostringstream message; message << "Function graph: " << analysis.LiveRegions << "/" << analysis.TotalRegions << " live regions; address-taken roots=" << analysis.AddressTakenRoots << "; unwind functions=" << input.Functions.size() << "\n"; progress.Message(message.str()); }
         return result;
     }

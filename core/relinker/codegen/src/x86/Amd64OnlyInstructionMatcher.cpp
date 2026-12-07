@@ -171,6 +171,35 @@ bool _validWait(const DecodedInstruction& instr) {
     return instr.Length <= kMaxInstructionLength && std::find(instr.Data, opcode, X64OpcodeConstants::PrefixLock) == opcode;
 }
 
+bool _canLeadAmd64OnlyOpcode(const std::uint8_t* data, const std::size_t length) {
+    const auto pos = DecodedInstruction{data, length}.OpcodeOffset();
+    if (pos >= length)
+        return false;
+    const std::uint8_t lead = data[pos];
+    if (lead == 0xC4 || lead == 0xC5)
+        return true;
+    if (lead != 0x0F || pos + 1 >= length)
+        return false;
+    switch (data[pos + 1]) {
+    case 0x01:
+    case 0x2B:
+    case 0x38:
+    case 0x3A:
+    case 0x52:
+    case 0x53:
+    case 0x78:
+    case 0x79:
+    case 0xAE:
+    case 0xBC:
+    case 0xBD:
+    case 0xC2:
+    case 0xC7:
+        return true;
+    default:
+        return false;
+    }
+}
+
 class Amd64OnlyInstructionMatcher : public IAmd64OnlyInstructionMatcher {
 public:
     explicit Amd64OnlyInstructionMatcher(const Amd64OnlyTarget target) : _target(target) {}
@@ -481,6 +510,8 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
     std::span<const std::uint8_t> trailing,
     const std::span<const std::uint8_t> following
 ) const {
+    if (!_canLeadAmd64OnlyOpcode(data, length))
+        return std::nullopt;
     const DecodedInstruction instr{data, length};
 
     const Entry* flush = instr.IsClflush() ? &kClflush : instr.IsClflushopt() ? &kClflushopt : instr.IsClwb() ? &kClwb : nullptr;

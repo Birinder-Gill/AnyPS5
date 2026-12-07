@@ -357,12 +357,38 @@ static std::size_t NextRangeBegin(const std::vector<CodeRange>& ranges, const st
     return static_cast<std::size_t>(after->Begin);
 }
 
-static void QueueInstructionTargets(std::vector<std::size_t>& pending, const std::vector<bool>& visited, const std::vector<CodeRange>& unwind, const Codegen::DecodedInstructionInfo& info, const std::vector<std::uint8_t>& code, const std::size_t pos, const std::size_t limit) {
+static bool TestBit(const std::vector<std::uint64_t>& bits, const std::size_t index) {
+    return (bits[index >> 6] & (std::uint64_t{1} << (index & 63))) != 0;
+}
+
+static bool SetBit(std::vector<std::uint64_t>& bits, const std::size_t index) {
+    auto& word = bits[index >> 6];
+    const auto bit = std::uint64_t{1} << (index & 63);
+    if ((word & bit) != 0) return false;
+    word |= bit;
+    return true;
+}
+
+static void MarkRangeBits(std::vector<std::uint64_t>& bits, const std::size_t begin, const std::size_t end) {
+    if (begin >= end) return;
+    const auto firstWord = begin >> 6;
+    const auto lastWord = (end - 1) >> 6;
+    if (firstWord == lastWord) {
+        bits[firstWord] |= (~std::uint64_t{0} << (begin & 63)) & (~std::uint64_t{0} >> ((64 - (end & 63)) & 63));
+        return;
+    }
+    bits[firstWord] |= ~std::uint64_t{0} << (begin & 63);
+    for (std::size_t w = firstWord + 1; w < lastWord; ++w)
+        bits[w] = ~std::uint64_t{0};
+    bits[lastWord] |= ~std::uint64_t{0} >> ((64 - (end & 63)) & 63);
+}
+
+static void QueueInstructionTargets(std::vector<std::size_t>& pending, const std::vector<std::uint64_t>& visitedBits, const std::vector<std::uint64_t>& unwindBits, const Codegen::DecodedInstructionInfo& info, const std::vector<std::uint8_t>& code, const std::size_t pos, const std::size_t limit) {
     if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
         const auto target = static_cast<std::int64_t>(pos + info.Length) + info.BranchDisp;
         if (target >= 0 && target < static_cast<std::int64_t>(limit)) {
             const auto targetPos = static_cast<std::size_t>(target);
-            if (!ContainsOffset(unwind, targetPos) && !visited[targetPos])
+            if (!TestBit(unwindBits, targetPos) && !TestBit(visitedBits, targetPos))
                 pending.push_back(targetPos);
         }
     }
@@ -374,20 +400,26 @@ static void QueueInstructionTargets(std::vector<std::size_t>& pending, const std
         const auto target = static_cast<std::int64_t>(pos + info.Length) + disp;
         if (target >= 0 && target < static_cast<std::int64_t>(limit)) {
             const auto targetPos = static_cast<std::size_t>(target);
-            if (!ContainsOffset(unwind, targetPos) && !visited[targetPos])
+            if (!TestBit(unwindBits, targetPos) && !TestBit(visitedBits, targetPos))
                 pending.push_back(targetPos);
         }
     }
 }
 
 static std::vector<CodeRange> DiscoverRoutines(const std::vector<std::uint8_t>& code, const std::size_t limit, const std::vector<CodeRange>& unwindRanges) {
-    if (unwindRanges.empty())
+    if (unwindRanges.empty() || limit == 0)
         return {};
     const auto unwind = Codegen::MergeCodeRanges(unwindRanges);
     std::vector<CodeRange> routines = unwind;
     const Codegen::X64InstructionDecoder decoder;
+    const std::size_t wordCount = (limit + 63) / 64;
+    std::vector<std::uint64_t> unwindBits(wordCount, 0);
+    for (const auto& range : unwind) {
+        if (range.Begin < limit)
+            MarkRangeBits(unwindBits, static_cast<std::size_t>(range.Begin), static_cast<std::size_t>(std::min<ByteCount>(range.End, limit)));
+    }
     std::vector<std::size_t> pending;
-    std::vector<bool> visited(limit, false);
+    std::vector<std::uint64_t> visitedBits(wordCount, 0);
     for (const auto& range : unwind) {
         if (range.Begin >= limit)
             continue;
@@ -402,22 +434,21 @@ static std::vector<CodeRange> DiscoverRoutines(const std::vector<std::uint8_t>& 
             }
             if (info.Length == 0 || info.Length > end - pos)
                 break;
-            QueueInstructionTargets(pending, visited, unwind, info, code, pos, limit);
-            for (std::size_t b = 0; b < info.Length; ++b)
-                visited[pos + b] = true;
+            QueueInstructionTargets(pending, visitedBits, unwindBits, info, code, pos, limit);
+            MarkRangeBits(visitedBits, pos, pos + info.Length);
             pos += info.Length;
         }
     }
 
-    std::set<std::size_t> explored;
+    std::vector<std::uint64_t> exploredBits(wordCount, 0);
     while (!pending.empty()) {
         const auto root = pending.back();
         pending.pop_back();
-        if (root >= limit || ContainsOffset(unwind, root) || !explored.insert(root).second)
+        if (root >= limit || TestBit(unwindBits, root) || !SetBit(exploredBits, root))
             continue;
         auto pos = root;
-        while (pos < limit && !ContainsOffset(unwind, pos)) {
-            if (visited[pos] && pos != root)
+        while (pos < limit && !TestBit(unwindBits, pos)) {
+            if (TestBit(visitedBits, pos) && pos != root)
                 break;
             const auto fence = NextRangeBegin(unwind, pos, limit);
             Codegen::DecodedInstructionInfo info;
@@ -428,9 +459,8 @@ static std::vector<CodeRange> DiscoverRoutines(const std::vector<std::uint8_t>& 
             }
             if (info.Length == 0 || info.Length > fence - pos)
                 break;
-            QueueInstructionTargets(pending, visited, unwind, info, code, pos, limit);
-            for (std::size_t b = 0; b < info.Length; ++b)
-                visited[pos + b] = true;
+            QueueInstructionTargets(pending, visitedBits, unwindBits, info, code, pos, limit);
+            MarkRangeBits(visitedBits, pos, pos + info.Length);
             pos += info.Length;
             if (EndsControlFlow(info.FlowKind))
                 break;
@@ -473,6 +503,9 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
         const auto opcodeOffset = Codegen::DecodedInstruction{codeSection.data() + start, match.Length}.OpcodeOffset();
         const std::size_t opcode = start + opcodeOffset;
         const std::size_t spanLimit = std::min(limit, start + static_cast<std::size_t>(match.Length));
+
+        if (opcode >= spanLimit || (codeSection[opcode] != SYSCALL_BYTE0 && codeSection[opcode] != INT80_BYTE0))
+            return;
 
         const auto kind = ClassifyForbiddenInstruction(codeSection, opcode, spanLimit);
 

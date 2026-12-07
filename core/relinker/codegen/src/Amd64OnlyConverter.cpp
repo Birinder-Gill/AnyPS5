@@ -8,6 +8,7 @@
 #include <codegen/x86/IAmd64OnlyInstructionMatcher.hpp>
 #include <codegen/x86/StubBodyBuilder.hpp>
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -44,13 +45,52 @@ struct Placement {
     std::size_t ReplacementLength = 0;
 };
 
+class BranchTargetBits {
+public:
+    BranchTargetBits() = default;
+    BranchTargetBits(const std::uint64_t mappedAddress, const std::size_t segmentSize)
+        : _mappedAddress(mappedAddress), _segmentSize(segmentSize), _bits((segmentSize + 63) / 64, 0) {}
+
+    void Set(const std::uint64_t address) {
+        if (address < _mappedAddress || address - _mappedAddress >= _segmentSize)
+            return;
+        const auto offset = static_cast<std::size_t>(address - _mappedAddress);
+        _bits[offset >> 6] |= (std::uint64_t{1} << (offset & 63));
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> FindFirstAfter(const std::uint64_t start, const std::uint64_t end) const {
+        if (_segmentSize == 0 || start >= end || end - start <= 1 || end <= _mappedAddress)
+            return std::nullopt;
+        const auto loAddress = start + 1;
+        const auto beginBit = loAddress <= _mappedAddress ? std::size_t{0} : static_cast<std::size_t>(loAddress - _mappedAddress);
+        const auto endBit = std::min<std::size_t>(_segmentSize, static_cast<std::size_t>(end - _mappedAddress));
+        if (beginBit >= endBit)
+            return std::nullopt;
+        const auto firstWord = beginBit >> 6;
+        const auto lastWord = (endBit - 1) >> 6;
+        for (std::size_t w = firstWord; w <= lastWord; ++w) {
+            auto word = _bits[w];
+            if (w == firstWord) word &= (~std::uint64_t{0} << (beginBit & 63));
+            if (w == lastWord) word &= (~std::uint64_t{0} >> ((64 - (endBit & 63)) & 63));
+            if (word != 0)
+                return _mappedAddress + w * 64 + static_cast<std::uint64_t>(std::countr_zero(word));
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::uint64_t _mappedAddress = 0;
+    std::size_t _segmentSize = 0;
+    std::vector<std::uint64_t> _bits;
+};
+
 class WindowPlacer {
 public:
     WindowPlacer(
         std::vector<std::uint8_t>& seg,
         const std::vector<InstructionMatch>& matches,
         const Domain::ProgramHeader& ph,
-        const std::set<std::uint64_t>& branchTargets,
+        const BranchTargetBits& branchTargets,
         const std::set<std::size_t>& pending,
         const std::set<std::size_t>& movableNops,
         const std::set<std::size_t>& claimed,
@@ -105,7 +145,7 @@ private:
     std::vector<std::uint8_t>& _seg;
     const std::vector<InstructionMatch>& _matches;
     const Domain::ProgramHeader& _ph;
-    const std::set<std::uint64_t>& _branchTargets;
+    const BranchTargetBits& _branchTargets;
     const std::set<std::size_t>& _pending;
     const std::set<std::size_t>& _movableNops;
     const std::set<std::size_t>& _claimed;
@@ -120,8 +160,7 @@ private:
     [[nodiscard]] DecodedInstructionInfo _info(const std::size_t index) const { return _decoder.DecodeInstruction(_seg.data() + _matches[index].Offset, _matches[index].Length); }
 
     [[nodiscard]] bool _entered(const std::uint64_t start, const std::uint64_t end) const {
-        const auto hit = _branchTargets.upper_bound(start);
-        return hit != _branchTargets.end() && *hit < end;
+        return _branchTargets.FindFirstAfter(start, end).has_value();
     }
 
     [[nodiscard]] bool _int3(const std::size_t index) const {
@@ -294,7 +333,7 @@ private:
         std::uint64_t total
     ) const;
 
-    [[nodiscard]] static std::set<std::uint64_t> _collectBranchTargets(
+    [[nodiscard]] static BranchTargetBits _collectBranchTargets(
         const std::vector<std::uint8_t>& seg,
         const std::vector<InstructionMatch>& matches,
         const Domain::ProgramHeader& ph,
@@ -303,20 +342,30 @@ private:
     );
 };
 
-std::set<std::uint64_t> Amd64OnlyConverter::_collectBranchTargets(
+BranchTargetBits Amd64OnlyConverter::_collectBranchTargets(
     const std::vector<std::uint8_t>& seg,
     const std::vector<InstructionMatch>& matches,
     const Domain::ProgramHeader& ph,
     const std::vector<std::uint8_t>& fileBytes,
     const std::vector<Domain::ProgramHeader>& segments
 ) {
+    std::vector<std::uint64_t> instrStartBits((seg.size() + 63) / 64, 0);
+    for (const auto& match : matches) {
+        if (match.Offset < seg.size())
+            instrStartBits[static_cast<std::size_t>(match.Offset) >> 6] |= (std::uint64_t{1} << (static_cast<std::size_t>(match.Offset) & 63));
+    }
     const auto startsInstruction = [&](const std::uint64_t address) {
+        if (address < ph.MappedAddress)
+            return false;
         const auto offset = address - ph.MappedAddress;
-        const auto match = std::lower_bound(matches.begin(), matches.end(), offset, [](const InstructionMatch& item, const std::uint64_t value) { return item.Offset < value; });
-        return match != matches.end() && match->Offset == offset;
+        return offset < seg.size() && (instrStartBits[static_cast<std::size_t>(offset) >> 6] & (std::uint64_t{1} << (static_cast<std::size_t>(offset) & 63))) != 0;
     };
     const auto pastPrefixes = [&](const std::uint64_t address) {
+        if (address < ph.MappedAddress)
+            return false;
         const auto offset = address - ph.MappedAddress;
+        if (offset < seg.size() && (instrStartBits[static_cast<std::size_t>(offset) >> 6] & (std::uint64_t{1} << (static_cast<std::size_t>(offset) & 63))) != 0)
+            return false;
         const auto after = std::upper_bound(matches.begin(), matches.end(), offset, [](const std::uint64_t value, const InstructionMatch& item) { return value < item.Offset; });
         if (after == matches.begin())
             return false;
@@ -324,9 +373,20 @@ std::set<std::uint64_t> Amd64OnlyConverter::_collectBranchTargets(
         const auto inside = offset - match.Offset;
         return inside != 0 && inside < match.Length && inside > DecodedInstruction{seg.data() + match.Offset, match.Length}.OpcodeOffset();
     };
+    const auto mayNeedBranchTargetDecode = [&](const std::uint8_t* data, const std::size_t length) {
+        const auto pos = DecodedInstruction{data, length}.OpcodeOffset();
+        if (pos >= length)
+            return false;
+        const std::uint8_t op = data[pos];
+        if (op == kLea || op == 0xE8 || op == 0xE9 || op == 0xEB || (op >= 0x70 && op <= 0x7F) || (op >= 0xE0 && op <= 0xE3))
+            return true;
+        return op == X64OpcodeConstants::TwoByteOpcodeEscape && pos + 1 < length && data[pos + 1] >= 0x80 && data[pos + 1] <= 0x8F;
+    };
     const X64InstructionDecoder decoder;
-    std::set<std::uint64_t> targets;
+    BranchTargetBits targets(ph.MappedAddress, seg.size());
     for (const auto& match : matches) {
+        if (!mayNeedBranchTargetDecode(seg.data() + match.Offset, match.Length))
+            continue;
         const auto info = decoder.DecodeInstruction(seg.data() + match.Offset, match.Length);
         const auto next = ph.MappedAddress + match.Offset + info.Length;
         if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
@@ -334,7 +394,7 @@ std::set<std::uint64_t> Amd64OnlyConverter::_collectBranchTargets(
             const auto target = next + displacement;
             const auto wrapped = info.BranchDisp < 0 ? target > next : target < next;
             if (!wrapped && !pastPrefixes(target))
-                targets.insert(target);
+                targets.Set(target);
         } else if (info.HasRipRelativeDisp && info.Opcode == kLea) {
             std::int32_t displacement;
             std::memcpy(&displacement, seg.data() + match.Offset + info.RipRelativeDispOffset, sizeof(displacement));
@@ -368,7 +428,7 @@ std::set<std::uint64_t> Amd64OnlyConverter::_collectBranchTargets(
                         : table + static_cast<std::uint64_t>(static_cast<std::int64_t>(relative));
                     if (!startsInstruction(target))
                         break;
-                    targets.insert(target);
+                    targets.Set(target);
                 }
             }
         }
@@ -395,7 +455,11 @@ void Amd64OnlyConverter::_convertSegment(
     );
 
     const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); });
-    const auto matches = _atFileOffset(ph.Offset, [&] { return scanner->ScanCodeSection(seg, 0, seg.size()); });
+    std::vector<InstructionMatch> matches;
+    matches.reserve(segSize / 3);
+    _atFileOffset(ph.Offset, [&] {
+        scanner->VisitCodeSection(seg, 0, seg.size(), [&](const InstructionMatch& match) { matches.push_back(match); });
+    });
 
     if (progress) progress(completed + segSize, total);
     std::vector<Pending> pending;
@@ -417,7 +481,7 @@ void Amd64OnlyConverter::_convertSegment(
     const bool needsBranchTargets = std::any_of(pending.begin(), pending.end(), [](const Pending& item) {
         return item.Substitution.Lowering == Amd64OnlyLowering::Trampoline;
     });
-    const auto branchTargets = needsBranchTargets ? _collectBranchTargets(seg, matches, ph, fileBytes, segments) : std::set<std::uint64_t>{};
+    const auto branchTargets = needsBranchTargets ? _collectBranchTargets(seg, matches, ph, fileBytes, segments) : BranchTargetBits{};
 
     const auto writeInPlace = [&](const Pending& item) {
         const auto& match = item.Instruction;
@@ -507,8 +571,7 @@ void Amd64OnlyConverter::_convertSegment(
                         throw CodegenException("AMD-only instruction sequence has no out-of-line lowering", fileOffset);
                     stub = std::move(*relocated);
                 }
-                const auto hit = branchTargets.upper_bound(address);
-                if (hit != branchTargets.end() && *hit < address + siteLength)
+                if (const auto hit = branchTargets.FindFirstAfter(address, address + siteLength))
                     throw CodegenException("Branch enters an AMD-only instruction", ph.Offset + (*hit - ph.MappedAddress));
                 const auto begin = seg.begin() + static_cast<std::ptrdiff_t>(match.Offset);
                 result.Trampolines.push_back({
