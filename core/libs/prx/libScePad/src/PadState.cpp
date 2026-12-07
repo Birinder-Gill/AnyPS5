@@ -73,8 +73,9 @@ namespace {
         initialSlots[0].connected = true;
         return initialSlots;
     }();
+    std::uint8_t connectedSlotCount = 1;
     std::exception_ptr failure;
-    bool initialized = false;
+    std::atomic<bool> initialized{false};
     Pad::InputScript* Script();
     constexpr float kAngularVelocityDeadband = 0.017453292f;
 
@@ -169,7 +170,7 @@ void Pad::Initialize() {
     std::lock_guard lock(stateMutex);
     if (failure) std::rethrow_exception(failure);
     Script();
-    if (!initialized) {
+    if (!initialized.load(std::memory_order_relaxed)) {
         const std::uint64_t now = sceKernelGetProcessTime();
         for (std::size_t i = 0; i < slots.size(); ++i) {
             slots[i].timestamp = now;
@@ -185,12 +186,11 @@ void Pad::Initialize() {
         slot.liveTriggerStatuses.fill(0);
         slot.liveTriggerStatusValid = false;
     }
-    initialized = true;
+    initialized.store(true, std::memory_order_release);
 }
 
 bool Pad::IsInitialized() {
-    std::lock_guard lock(stateMutex);
-    return initialized;
+    return initialized.load(std::memory_order_acquire);
 }
 
 namespace {
@@ -249,12 +249,8 @@ PadData BuildData(PadSlot& slot, const PadInputState& state, std::uint64_t chang
     data.angular_velocity_y = gyro[1];
     data.angular_velocity_z = gyro[2];
 
-    std::uint8_t connectedCount = 0;
-    for (const auto& s : slots) {
-        if (s.connected) ++connectedCount;
-    }
     data.connected = slot.connected;
-    data.connected_count = connectedCount > 0 ? connectedCount : 1;
+    data.connected_count = connectedSlotCount > 0 ? connectedSlotCount : 1;
     data.timestamp = changeTime;
 
     std::uint8_t touchNum = 0;
@@ -297,11 +293,7 @@ bool WithdrawnPort(int port, const PadSlot& slot) {
 PadData WithdrawnData(std::uint64_t changeTime) {
     PadData data{};
     data.orientation_w = 1.0f;
-    std::uint8_t connectedCount = 0;
-    for (const auto& s : slots) {
-        if (s.connected) ++connectedCount;
-    }
-    data.connected_count = connectedCount;
+    data.connected_count = connectedSlotCount;
     data.timestamp = changeTime;
     return data;
 }
@@ -389,6 +381,7 @@ Pad::InputCommandFile::Input InjectedInput(std::uint64_t now, bool titleRead = f
 }
 
 Pad::InputCommandFile::Input InjectedTitleInput(std::uint64_t now) {
+    if (InjectedCommands().Empty() && Script() == nullptr) return {};
     auto injected = InjectedInput(now, true);
     if (slots[0].state.intercepted) injectedHeldThroughCapture |= injected.buttons;
     else injectedHeldThroughCapture &= InjectedCommands().HeldThrough(injectedHeldAt, now);
@@ -411,6 +404,8 @@ std::filesystem::path EnvironmentPath(const wchar_t* wide, const char* narrow) {
 void ApplyRecording(PadData& data, std::uint64_t now) {
     static Pad::RecordingPlayer player(EnvironmentPath(L"APS5_PAD_REPLAY", "APS5_PAD_REPLAY"));
     static Pad::RecordingWriter writer(EnvironmentPath(L"APS5_PAD_RECORD", "APS5_PAD_RECORD"));
+    static const bool active = player.Active() || writer.Active();
+    if (!active) return;
     if (const auto replayed = player.At(now)) {
         data.buttons = replayed->buttons;
         data.left_stick_x = replayed->sticks[0];
@@ -432,7 +427,7 @@ PadData Pad::ReadState(int port) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) throw std::invalid_argument("Pad: invalid port");
     std::lock_guard lock(stateMutex);
     if (failure) std::rethrow_exception(failure);
-    if (!initialized) throw std::runtime_error("Pad: read before initialization");
+    if (!initialized.load(std::memory_order_relaxed)) throw std::runtime_error("Pad: read before initialization");
     const std::uint64_t now = sceKernelGetProcessTime();
     const auto injected = port == 0 ? InjectedTitleInput(now) : Pad::InputCommandFile::Input{};
     auto& slot = slots[port];
@@ -455,7 +450,7 @@ int Pad::Read(PadData* data, int num, int port) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) throw std::invalid_argument("Pad: invalid port");
     std::lock_guard lock(stateMutex);
     if (failure) std::rethrow_exception(failure);
-    if (!initialized) throw std::runtime_error("Pad: read before initialization");
+    if (!initialized.load(std::memory_order_relaxed)) throw std::runtime_error("Pad: read before initialization");
     auto& slot = slots[port];
     slot.pressedSinceRead = 0;
     const std::uint64_t now = sceKernelGetProcessTime();
@@ -669,7 +664,10 @@ void Pad::SetMotionEnabled(bool enabled) {
 void Pad::SetConnected(int port, bool connected) {
     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
     std::lock_guard lock(stateMutex);
-    slots[port].connected = connected;
+    if (slots[port].connected != connected) {
+        connectedSlotCount = static_cast<std::uint8_t>(connected ? connectedSlotCount + 1 : connectedSlotCount - 1);
+        slots[port].connected = connected;
+    }
 }
 
 bool Pad::IsConnected(int port) {
