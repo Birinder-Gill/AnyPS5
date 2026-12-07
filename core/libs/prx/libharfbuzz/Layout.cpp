@@ -53,7 +53,7 @@ std::uint32_t Enumerate(hb_face_t* face, std::uint32_t start, std::uint32_t* cou
     if (!WritableGuest(count, sizeof(*count))) NotImplemented_nid_no_patch(caller);
     if (written && !WritableGuest(tags, static_cast<std::size_t>(written) * sizeof(*tags)))
         NotImplemented_nid_no_patch(caller);
-    std::array<std::uint32_t, 64> stackTags;
+    std::array<std::uint32_t, 64> stackTags{};
     std::vector<std::uint32_t> heapTags;
     std::uint32_t* hostTags = nullptr;
     if (written != 0) {
