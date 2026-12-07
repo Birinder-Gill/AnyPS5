@@ -1196,7 +1196,24 @@ def function_body(lines, start):
     return None
 
 
-def output(check, repo):
+def base_branch_name(ref):
+    name = (ref or "").strip()
+    if name.startswith("refs/remotes/"):
+        parts = name.removeprefix("refs/remotes/").split("/", 1)
+        name = parts[1] if len(parts) == 2 else ""
+    elif name.startswith("refs/heads/"):
+        name = name.removeprefix("refs/heads/")
+    else:
+        for prefix in ("upstream/", "origin/"):
+            if name.startswith(prefix):
+                name = name.removeprefix(prefix)
+                break
+    if not name or name == "HEAD" or any(tok in name for tok in ("~", "^", "..")) or re.fullmatch(r"[0-9a-fA-F]{40}", name):
+        return "main"
+    return name
+
+
+def output(check, repo, branch="main"):
     errors = 0
     rows = []
     actions = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -1212,7 +1229,7 @@ def output(check, repo):
             print(f"{path or '(pull request)'}{f':{line}' if line else ''}: {level}: [{rule}] {text}")
         where = f"`{path}:{line}`" if line else f"`{path}`" if path else ""
         cell = text.replace("|", "\\|")
-        rows.append(f"| {level} | [{rule}](https://github.com/{repo}/blob/main/{doc}) | {where} | {cell} |")
+        rows.append(f"| {level} | [{rule}](https://github.com/{repo}/blob/{branch}/{doc}) | {where} | {cell} |")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as out:
@@ -1276,4 +1293,4 @@ if __name__ == "__main__":
         check.pull_request(pr["title"], pr["body"])
     elif args.title is not None or args.body:
         check.pull_request(args.title or "", body)
-    raise SystemExit(output(check, os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")))
+    raise SystemExit(output(check, os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5"), base_branch_name(base)))
