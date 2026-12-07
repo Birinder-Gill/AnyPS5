@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 
+#include <algorithm>
 #include <array>
 #include <initializer_list>
 #include <iterator>
@@ -112,6 +113,44 @@ public:
 	[[nodiscard]] std::vector<uint32_t> Build() const;
 
 private:
+	template <typename T>
+	static constexpr bool IsScalarOperand =
+	    std::is_integral_v<std::decay_t<T>> || std::is_enum_v<std::decay_t<T>>;
+
+	static constexpr uint32_t EncodeScalarOperand(uint32_t value) {
+		return value;
+	}
+
+	static constexpr uint32_t EncodeScalarOperand(int32_t value) {
+		return static_cast<uint32_t>(value);
+	}
+
+	template <typename T>
+	requires std::is_enum_v<T>
+	static constexpr uint32_t EncodeScalarOperand(T value) {
+		static_assert(sizeof(T) == sizeof(uint32_t));
+		return static_cast<uint32_t>(value);
+	}
+
+	static void WriteOperand(uint32_t*& out, uint32_t value) {
+		*out++ = value;
+	}
+
+	static void WriteOperand(uint32_t*& out, int32_t value) {
+		*out++ = static_cast<uint32_t>(value);
+	}
+
+	template <typename T>
+	requires std::is_enum_v<T>
+	static void WriteOperand(uint32_t*& out, T value) {
+		static_assert(sizeof(T) == sizeof(uint32_t));
+		*out++ = static_cast<uint32_t>(value);
+	}
+
+	static void WriteOperand(uint32_t*& out, std::span<const uint32_t> values) {
+		out = std::copy_n(values.data(), values.size(), out);
+	}
+
 	static void AppendOperand(std::vector<uint32_t>& words, uint32_t value) {
 		words.push_back(value);
 	}
@@ -133,7 +172,16 @@ private:
 
 	template <typename... Args>
 	static void AppendOperands(std::vector<uint32_t>& words, const Args&... operands) {
-		(AppendOperand(words, operands), ...);
+		if constexpr ((IsScalarOperand<Args> && ...)) {
+			const std::array<uint32_t, sizeof...(Args)> encoded {EncodeScalarOperand(operands)...};
+			words.insert(words.end(), encoded.begin(), encoded.end());
+		} else {
+			const size_t add    = (0u + ... + OperandWordCount(operands));
+			const size_t offset = words.size();
+			words.resize(offset + add);
+			auto* out = words.data() + offset;
+			(WriteOperand(out, operands), ...);
+		}
 	}
 
 	template <typename T>
@@ -148,10 +196,21 @@ private:
 	template <typename... Args>
 	static void AppendInstruction(std::vector<uint32_t>& section, spv::Op opcode,
 	                              const Args&... operands) {
-		const auto offset = section.size();
-		AppendOperands(section, opcode, operands...);
-		const auto word_count = static_cast<uint32_t>(section.size() - offset);
-		section[offset] |= word_count << spv::WordCountShift;
+		if constexpr ((IsScalarOperand<Args> && ...)) {
+			constexpr uint32_t word_count = static_cast<uint32_t>(1u + sizeof...(Args));
+			const std::array<uint32_t, word_count> encoded {
+			    static_cast<uint32_t>(opcode) | (word_count << spv::WordCountShift),
+			    EncodeScalarOperand(operands)...};
+			section.insert(section.end(), encoded.begin(), encoded.end());
+		} else {
+			const size_t word_count = (1u + ... + OperandWordCount(operands));
+			const size_t offset     = section.size();
+			section.resize(offset + word_count);
+			auto* out = section.data() + offset;
+			*out++    = static_cast<uint32_t>(opcode) |
+			         (static_cast<uint32_t>(word_count) << spv::WordCountShift);
+			(WriteOperand(out, operands), ...);
+		}
 	}
 
 	struct DeclSlot {
