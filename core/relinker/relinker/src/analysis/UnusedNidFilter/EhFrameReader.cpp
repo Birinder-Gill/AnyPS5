@@ -2,6 +2,7 @@
 #include <cstring>
 #include <limits>
 #include <algorithm>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -24,7 +25,12 @@ struct Cie {
 
 class Reader {
 public:
-    Reader(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::map<VirtualAddress, VirtualAddress>& pointers, const std::set<VirtualAddress>& importSlots) : bytes(bytes), headers(headers), pointers(pointers), importSlots(importSlots) {}
+    Reader(const std::vector<std::uint8_t>& bytes, const std::vector<ProgramHeader>& headers, const std::map<VirtualAddress, VirtualAddress>& pointers, const std::set<VirtualAddress>& importSlots) : bytes(bytes), headers(headers), pointers(pointers), importSlots(importSlots) {
+        auto loadHeaders = headers | std::views::filter([](const auto& header) { return header.Type == 1 && header.FileSize != 0; });
+        canCacheHeaders = std::ranges::adjacent_find(loadHeaders, [](const auto& left, const auto& right) {
+            return right.MappedAddress < left.MappedAddress || right.MappedAddress - left.MappedAddress < left.FileSize;
+        }) == loadHeaders.end();
+    }
 
     std::vector<StrictCodeRegion> Read() {
         std::vector<StrictCodeRegion> result;
@@ -43,14 +49,14 @@ public:
             if (position < segment.MappedAddress || position - segment.MappedAddress > segment.FileSize)
                 throw RelinkerException("Strict filter: EH frame header exceeds segment", position);
             if (count > segment.FileSize / 2) throw RelinkerException("Strict filter: invalid EH frame count", position);
-            const auto safeReserve = std::min<std::size_t>(static_cast<std::size_t>(count), bytes.size() / 2);
+            const auto safeReserve = std::min<std::uint64_t>(count, 65536);
             result.reserve(result.size() + safeReserve);
             bool monotonic = true;
             bool hasPrevious = false;
             VirtualAddress previousBegin = 0;
             std::unordered_set<std::pair<VirtualAddress, VirtualAddress>, PairHash> listed;
             std::vector<std::pair<VirtualAddress, VirtualAddress>> monotonicEntries;
-            monotonicEntries.reserve(std::min<std::size_t>(safeReserve, 65536));
+            monotonicEntries.reserve(safeReserve);
             for (std::uint64_t index = 0; index < count; ++index) {
                 const auto begin = encoded(position, tableEncoding, segment.MappedAddress);
                 const auto fde = encoded(position, tableEncoding, segment.MappedAddress);
@@ -87,6 +93,7 @@ private:
     mutable VirtualAddress cachedCieAddress = 0;
     mutable bool hasCachedCie = false;
     mutable Cie cachedCie{};
+    bool canCacheHeaders = false;
     mutable const ProgramHeader* cachedHeader = nullptr;
 
     VirtualAddress checkedRangeEnd(VirtualAddress address, std::uint64_t size) const {
@@ -94,7 +101,7 @@ private:
             throw RelinkerException("Strict filter: unwind range overflowed", address);
         const auto end = address + size;
         while (address < end) {
-            if (cachedHeader != nullptr && address >= cachedHeader->MappedAddress && address - cachedHeader->MappedAddress < cachedHeader->FileSize) {
+            if (canCacheHeaders && cachedHeader != nullptr && address >= cachedHeader->MappedAddress && address - cachedHeader->MappedAddress < cachedHeader->FileSize) {
                 const auto relative = address - cachedHeader->MappedAddress;
                 const auto chunk = std::min(end - address, cachedHeader->FileSize - relative);
                 if (cachedHeader->Offset > bytes.size() || relative > bytes.size() - cachedHeader->Offset ||
@@ -124,7 +131,7 @@ private:
 
     template<typename TValue>
     TValue read(VirtualAddress& address) const {
-        if (cachedHeader != nullptr && address >= cachedHeader->MappedAddress && address - cachedHeader->MappedAddress <= cachedHeader->FileSize && sizeof(TValue) <= cachedHeader->FileSize - (address - cachedHeader->MappedAddress)) {
+        if (canCacheHeaders && cachedHeader != nullptr && address >= cachedHeader->MappedAddress && address - cachedHeader->MappedAddress <= cachedHeader->FileSize && sizeof(TValue) <= cachedHeader->FileSize - (address - cachedHeader->MappedAddress)) {
             const auto relative = address - cachedHeader->MappedAddress;
             if (cachedHeader->Offset > bytes.size() || relative > bytes.size() - cachedHeader->Offset ||
                 sizeof(TValue) > std::numeric_limits<VirtualAddress>::max() - address)
