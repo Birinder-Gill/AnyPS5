@@ -148,7 +148,7 @@ void AdvanceChar(InputIteratorState<TChar>& in) {
 template<typename TChar>
 bool InputEnded(InputIteratorState<TChar>& first, InputIteratorState<TChar>& last) {
     PeekChar(first);
-    if (last.buffer != nullptr) PeekChar(last);
+    PeekChar(last);
     return (first.buffer == nullptr) == (last.buffer == nullptr);
 }
 
@@ -459,13 +459,13 @@ ParseResult ParseIntField(char* ac, InputIteratorState<TChar>& first, InputItera
             const char* cur = nullptr;
             const char* end = nullptr;
             if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
-                for (; cur + sizeof(TChar) <= end; cur += sizeof(TChar)) {
+                for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
                     const TChar ch = ReadBufferedChar<TChar>(cur);
+                    first.value = ch;
                     const std::size_t idx = matcher.Find(ch);
                     if (idx >= dlen) {
                         *nextSlot = const_cast<char*>(cur);
                         first.got = true;
-                        first.value = ch;
                         stopped = true;
                         break;
                     }
@@ -677,13 +677,13 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
                 const char* cur = nullptr;
                 const char* end = nullptr;
                 if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
-                    for (; cur + sizeof(TChar) <= end; cur += sizeof(TChar)) {
+                    for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
                         const TChar ch = ReadBufferedChar<TChar>(cur);
+                        first.value = ch;
                         const std::size_t idx = matcher.Find(ch);
                         if (idx >= offsetDigitEnd) {
                             *nextSlot = const_cast<char*>(cur);
                             first.got = true;
-                            first.value = ch;
                             stopped = true;
                             break;
                         }
@@ -757,12 +757,9 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
 
     if (parseHex && seenDigit && significant == 0) *ptr++ = '0';
 
-    char cDecimalPoint = '\0';
-    bool sawDecimalPoint = false;
+    const char cDecimalPoint = localeconv_nid_postfix()->decimal_point[0];
     if (!InputEnded(first, last) && PeekChar(first) == punct.decimalPoint) {
-        cDecimalPoint = localeconv_nid_postfix()->decimal_point[0];
         *ptr++ = cDecimalPoint;
-        sawDecimalPoint = true;
         AdvanceChar(first);
     }
 
@@ -773,12 +770,12 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
             const char* cur = nullptr;
             const char* end = nullptr;
             if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
-                for (; cur + sizeof(TChar) <= end; cur += sizeof(TChar)) {
+                for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
                     const TChar ch = ReadBufferedChar<TChar>(cur);
+                    first.value = ch;
                     if (ch != zeroWc) {
                         *nextSlot = const_cast<char*>(cur);
                         first.got = true;
-                        first.value = ch;
                         stoppedZero = true;
                         break;
                     }
@@ -827,13 +824,13 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
                 const char* cur = nullptr;
                 const char* end = nullptr;
                 if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
-                    for (; cur + sizeof(TChar) <= end; cur += sizeof(TChar)) {
+                    for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
                         const TChar ch = ReadBufferedChar<TChar>(cur);
+                        first.value = ch;
                         const std::size_t idx = matcher.Find(ch);
                         if (idx >= offsetDigitEnd) {
                             *nextSlot = const_cast<char*>(cur);
                             first.got = true;
-                            first.value = ch;
                             stoppedFrac = true;
                             break;
                         }
@@ -868,10 +865,10 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
         }
     }
 
-    if (parseHex && seenDigit && significant == 0 && sawDecimalPoint && ptr[-1] == cDecimalPoint) *ptr++ = '0';
+    if (parseHex && seenDigit && significant == 0 && ptr[-1] == cDecimalPoint) *ptr++ = '0';
 
     if (hasUnaccumulatedDigits) {
-        char& lastGotDigit = (sawDecimalPoint && ptr[-1] == cDecimalPoint) ? ptr[-2] : ptr[-1];
+        char& lastGotDigit = (ptr[-1] == cDecimalPoint) ? ptr[-2] : ptr[-1];
         if (lastGotDigit == '0' || lastGotDigit == (parseHex ? '8' : '5')) ++lastGotDigit;
     }
 
@@ -897,12 +894,12 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
             const char* cur = nullptr;
             const char* end = nullptr;
             if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
-                for (; cur + sizeof(TChar) <= end; cur += sizeof(TChar)) {
+                for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
                     const TChar ch = ReadBufferedChar<TChar>(cur);
+                    first.value = ch;
                     if (ch != zeroWc) {
                         *nextSlot = const_cast<char*>(cur);
                         first.got = true;
-                        first.value = ch;
                         stoppedExpZero = true;
                         break;
                     }
@@ -945,13 +942,13 @@ ParseResult ParseFloatField(char* ac, int maxSigDig, InputIteratorState<TChar>& 
                 const char* cur = nullptr;
                 const char* end = nullptr;
                 if (TryGetBufferedSpan(first, nextSlot, cur, end)) {
-                    for (; cur + sizeof(TChar) <= end; cur += sizeof(TChar)) {
+                    for (; static_cast<std::size_t>(end - cur) >= sizeof(TChar); cur += sizeof(TChar)) {
                         const TChar ch = ReadBufferedChar<TChar>(cur);
+                        first.value = ch;
                         const std::size_t idx = matcher.Find(ch);
                         if (idx >= OffsetDecDigitEnd) {
                             *nextSlot = const_cast<char*>(cur);
                             first.got = true;
-                            first.value = ch;
                             stoppedExp = true;
                             break;
                         }
