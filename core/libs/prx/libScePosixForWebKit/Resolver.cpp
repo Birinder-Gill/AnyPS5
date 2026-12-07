@@ -2,6 +2,7 @@
 #include "prx/libSceNet/include/Net.hpp"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -9,6 +10,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <unistd.h>
 #endif
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -24,6 +26,7 @@
 #include <cerrno>
 #include <new>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 #include <limits>
@@ -35,16 +38,95 @@ struct SavedErrno {
     ~SavedErrno() { errno = value; }
 };
 
-bool CopyResolverString(const char* source, std::string& destination) {
+std::size_t ResolverPageSize() {
+    static const std::size_t size = [] {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize != 0 ? static_cast<std::size_t>(info.dwPageSize) : static_cast<std::size_t>(4096);
+#else
+        const long value = ::sysconf(_SC_PAGESIZE);
+        return value > 0 ? static_cast<std::size_t>(value) : static_cast<std::size_t>(4096);
+#endif
+    }();
+    return size;
+}
+
+template<std::size_t StackCap>
+bool CopyResolverStringBuffered(const char* source, std::size_t maxLen,
+    std::array<char, StackCap>& stackBuf, std::size_t& outLen, std::string& heapOut, bool& usedHeap) {
+    outLen = 0;
+    usedHeap = false;
+    heapOut.clear();
+    if (!source) return false;
     const SavedErrno savedErrno;
-    auto address = reinterpret_cast<std::uintptr_t>(source);
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    const std::size_t pageSize = ResolverPageSize();
+    std::array<char, 256> chunk;
+    std::size_t offset = 0;
     for (;;) {
-        char value = 0;
-        if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address), sizeof(value))) return false;
-        if (value == 0) return true;
-        destination.push_back(value);
-        if (address == std::numeric_limits<std::uintptr_t>::max()) return false;
-        ++address;
+        if (offset >= maxLen) return false;
+        if (base > std::numeric_limits<std::uintptr_t>::max() - offset) return false;
+        const std::uintptr_t current = base + offset;
+        const std::size_t remaining = maxLen - offset;
+        const std::size_t toPageEnd = pageSize - static_cast<std::size_t>(current % pageSize);
+        const std::uintptr_t distToMax = std::numeric_limits<std::uintptr_t>::max() - current;
+        const std::size_t avail = distToMax < std::numeric_limits<std::size_t>::max()
+            ? static_cast<std::size_t>(distToMax) + 1 : std::numeric_limits<std::size_t>::max();
+        const std::size_t toRead = std::min({chunk.size(), toPageEnd, remaining, avail});
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), reinterpret_cast<const void*>(current), toRead)) return false;
+        const auto* nul = static_cast<const char*>(std::memchr(chunk.data(), '\0', toRead));
+        const std::size_t piece = nul != nullptr ? static_cast<std::size_t>(nul - chunk.data()) : toRead;
+        if (!usedHeap) {
+            if (outLen + piece < StackCap) {
+                if (piece != 0) std::memcpy(stackBuf.data() + outLen, chunk.data(), piece);
+                outLen += piece;
+            } else {
+                heapOut.reserve(outLen + piece + 1);
+                heapOut.assign(stackBuf.data(), outLen);
+                heapOut.append(chunk.data(), piece);
+                usedHeap = true;
+                outLen += piece;
+            }
+        } else {
+            heapOut.append(chunk.data(), piece);
+            outLen += piece;
+        }
+        if (nul != nullptr) {
+            if (!usedHeap) stackBuf[outLen] = '\0';
+            return true;
+        }
+        if (offset > std::numeric_limits<std::size_t>::max() - toRead) return false;
+        offset += toRead;
+    }
+}
+
+template<std::size_t MaxCap>
+bool CopyResolverStringFixed(const char* source, std::array<char, MaxCap>& stackBuf, std::size_t& outLen) {
+    outLen = 0;
+    if (!source) return false;
+    const SavedErrno savedErrno;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    const std::size_t pageSize = ResolverPageSize();
+    std::size_t offset = 0;
+    for (;;) {
+        if (offset >= MaxCap) return false;
+        if (base > std::numeric_limits<std::uintptr_t>::max() - offset) return false;
+        const std::uintptr_t current = base + offset;
+        const std::size_t remaining = MaxCap - offset;
+        const std::size_t toPageEnd = pageSize - static_cast<std::size_t>(current % pageSize);
+        const std::uintptr_t distToMax = std::numeric_limits<std::uintptr_t>::max() - current;
+        const std::size_t avail = distToMax < std::numeric_limits<std::size_t>::max()
+            ? static_cast<std::size_t>(distToMax) + 1 : std::numeric_limits<std::size_t>::max();
+        const std::size_t toRead = std::min({toPageEnd, remaining, avail});
+        if (!GuestCopyIn_nid_no_patch(stackBuf.data() + offset, reinterpret_cast<const void*>(current), toRead)) return false;
+        const auto* nul = static_cast<const char*>(std::memchr(stackBuf.data() + offset, '\0', toRead));
+        if (nul != nullptr) {
+            outLen = static_cast<std::size_t>(nul - stackBuf.data());
+            return true;
+        }
+        if (offset > std::numeric_limits<std::size_t>::max() - toRead) return false;
+        offset += toRead;
     }
 }
 
@@ -206,9 +288,12 @@ template<typename TLookupTag>
 GuestResolver::HostEntry* ResolveHost(const char* name) {
     if (!name || !Ready()) { *sceNetErrnoLoc() = 3; return nullptr; }
     try {
-        std::string nameCopy;
-        if (!CopyResolverString(name, nameCopy)) APS5_INVALID_ARG_EX;
-        name = nameCopy.c_str();
+        std::array<char, 256> nameStack;
+        std::string nameHeap;
+        std::size_t nameLen = 0;
+        bool nameOnHeap = false;
+        if (!CopyResolverStringBuffered(name, std::numeric_limits<std::size_t>::max(), nameStack, nameLen, nameHeap, nameOnHeap)) APS5_INVALID_ARG_EX;
+        name = nameOnHeap ? nameHeap.c_str() : nameStack.data();
         std::array<unsigned char, 4> numericAddress{};
         char* numericAliases[]{nullptr};
         char* numericAddresses[]{reinterpret_cast<char*>(numericAddress.data()), nullptr};
@@ -286,17 +371,21 @@ bool CopyHostEntry(const GuestResolver::HostEntry& source, GuestResolver::HostEn
     const auto address = reinterpret_cast<std::uintptr_t>(buffer);
     if (bytes + padding > std::numeric_limits<std::uintptr_t>::max() - address) APS5_INVALID_ARG_EX;
     char* const base = reinterpret_cast<char*>(address + padding);
-    std::vector<unsigned char> output(bytes);
+    std::array<unsigned char, 512> stackOutput;
+    std::vector<unsigned char> heapOutput;
+    unsigned char* const outBuf = bytes <= stackOutput.size()
+        ? stackOutput.data()
+        : (heapOutput.resize(bytes), heapOutput.data());
     std::size_t pointer = 0;
     std::size_t text = pointers;
     const auto copy = [&](const void* data, std::size_t size) {
         char* start = base + text;
-        std::memcpy(output.data() + text, data, size);
+        std::memcpy(outBuf + text, data, size);
         text += size;
         return start;
     };
     const auto appendPointer = [&](char* value) {
-        std::memcpy(output.data() + pointer, &value, sizeof(value));
+        std::memcpy(outBuf + pointer, &value, sizeof(value));
         pointer += sizeof(value);
     };
     GuestResolver::HostEntry converted{};
@@ -314,7 +403,7 @@ bool CopyHostEntry(const GuestResolver::HostEntry& source, GuestResolver::HostEn
     const GuestArena::HostWrite entryAccess(entry, sizeof(converted));
     if (!bufferAccess.Open() || !entryAccess.Open() ||
         !GuestWritable_nid_no_patch(base, bytes) || !GuestWritable_nid_no_patch(entry, sizeof(converted))) APS5_INVALID_ARG_EX;
-    if (!GuestCopyOut_nid_no_patch(base, output.data(), bytes) ||
+    if (!GuestCopyOut_nid_no_patch(base, outBuf, bytes) ||
         !GuestCopyOut_nid_no_patch(entry, &converted, sizeof(converted))) APS5_INVALID_ARG_EX;
     return true;
 }
@@ -348,17 +437,26 @@ int APS5_VABI scePosixForWebKit_gethostbyname_r(const char* name, GuestResolver:
 
 GuestResolver::ServiceEntry* APS5_VABI getservbyname_nid_postfix(const char* guestName, const char* guestProtocol) {
     if (!guestName) return nullptr;
-    std::string nameText;
-    std::string protocolText;
-    if (CopyGuestString_nid_no_patch(guestName, 64, nameText) != 0) return nullptr;
-    if (guestProtocol && CopyGuestString_nid_no_patch(guestProtocol, 64, protocolText) != 0) return nullptr;
-    const char* const name = nameText.c_str();
-    const char* const protocol = guestProtocol ? protocolText.c_str() : nullptr;
+    std::array<char, 64> nameStack;
+    std::array<char, 64> protocolStack;
+    std::size_t nameLen = 0;
+    std::size_t protocolLen = 0;
+    if (!CopyResolverStringFixed(guestName, nameStack, nameLen)) return nullptr;
+    if (guestProtocol && !CopyResolverStringFixed(guestProtocol, protocolStack, protocolLen)) return nullptr;
+    const char* const name = nameStack.data();
+    const char* const protocol = guestProtocol ? protocolStack.data() : nullptr;
     for (const auto& service : Services) {
-        bool named = std::strcmp(name, service.name) == 0;
-        for (const char* alias : service.aliases)
-            named = named || (alias && std::strcmp(name, alias) == 0);
-        if (!named || (protocol && std::strcmp(protocol, service.protocol) != 0)) continue;
+        if (protocol && std::strcmp(protocol, service.protocol) != 0) continue;
+        bool named = service.name[0] == name[0] && std::strcmp(name, service.name) == 0;
+        if (!named) {
+            for (const char* alias : service.aliases) {
+                if (alias && alias[0] == name[0] && std::strcmp(name, alias) == 0) {
+                    named = true;
+                    break;
+                }
+            }
+        }
+        if (!named) continue;
         static thread_local ServiceLookup lookup;
         std::size_t count = 0;
         for (const char* alias : service.aliases) {
@@ -413,15 +511,25 @@ int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service,
     }
     if (rawQuery && service) return 9;
     if (!Ready()) return 4;
-    std::string nodeCopy;
-    std::string serviceCopy;
+    std::array<char, 256> nodeStack;
+    std::array<char, 256> serviceStack;
+    std::string nodeHeap;
+    std::string serviceHeap;
+    std::size_t nodeLen = 0;
+    std::size_t serviceLen = 0;
+    bool nodeOnHeap = false;
+    bool serviceOnHeap = false;
     try {
-        if ((node && !CopyResolverString(node, nodeCopy)) || (service && !CopyResolverString(service, serviceCopy))) return 4;
+        constexpr std::size_t kMaxUnbounded = std::numeric_limits<std::size_t>::max();
+        if ((node && !CopyResolverStringBuffered(node, kMaxUnbounded, nodeStack, nodeLen, nodeHeap, nodeOnHeap)) ||
+            (service && !CopyResolverStringBuffered(service, kMaxUnbounded, serviceStack, serviceLen, serviceHeap, serviceOnHeap))) {
+            return 4;
+        }
     } catch (const std::bad_alloc&) {
         return 6;
     }
-    if (node) node = nodeCopy.c_str();
-    if (service) service = serviceCopy.c_str();
+    if (node) node = nodeOnHeap ? nodeHeap.c_str() : nodeStack.data();
+    if (service) service = serviceOnHeap ? serviceHeap.c_str() : serviceStack.data();
     const char* numericName = nullptr;
     if (node && hints && (hints->flags & 2)) {
         std::array<unsigned char, 4> v4{};
