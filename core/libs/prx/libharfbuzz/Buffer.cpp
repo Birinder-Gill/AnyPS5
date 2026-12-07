@@ -102,11 +102,20 @@ hb_unicode_funcs_t* CreateIcuFunctions() {
     hb_unicode_funcs_set_mirroring_func(funcs, [](hb_unicode_funcs_t*, hb_codepoint_t code, void*) {
         return static_cast<hb_codepoint_t>(u_charMirror(code));
     }, nullptr, nullptr);
-    hb_unicode_funcs_set_script_func(funcs, [](hb_unicode_funcs_t*, hb_codepoint_t code, void*) {
+    static const std::array<hb_script_t, USCRIPT_CODE_LIMIT> scriptTable = [] {
+        std::array<hb_script_t, USCRIPT_CODE_LIMIT> values{};
+        for (int i = 0; i < USCRIPT_CODE_LIMIT; ++i) {
+            values[static_cast<std::size_t>(i)] = hb_script_from_string(uscript_getShortName(static_cast<UScriptCode>(i)), -1);
+        }
+        return values;
+    }();
+    hb_unicode_funcs_set_script_func(funcs, [](hb_unicode_funcs_t*, hb_codepoint_t code, void* context) {
         UErrorCode error = U_ZERO_ERROR;
         const auto script = uscript_getScript(code, &error);
-        return U_FAILURE(error) ? HB_SCRIPT_UNKNOWN : hb_script_from_string(uscript_getShortName(script), -1);
-    }, nullptr, nullptr);
+        if (U_FAILURE(error)) return HB_SCRIPT_UNKNOWN;
+        if (script >= 0 && script < USCRIPT_CODE_LIMIT) return static_cast<const hb_script_t*>(context)[static_cast<std::size_t>(script)];
+        return hb_script_from_string(uscript_getShortName(script), -1);
+    }, const_cast<hb_script_t*>(scriptTable.data()), nullptr);
     hb_unicode_funcs_set_compose_func(funcs, [](hb_unicode_funcs_t*, hb_codepoint_t a, hb_codepoint_t b,
                                                hb_codepoint_t* composed, void* context) -> hb_bool_t {
         const auto result = unorm2_composePair(static_cast<const UNormalizer2*>(context), a, b);
