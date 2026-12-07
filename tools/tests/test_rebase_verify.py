@@ -533,6 +533,21 @@ class CountHelperTests(unittest.TestCase):
     def test_default_onto_returns_an_explicit_name_without_asking_git(self):
         self.assertEqual(rebase_verify.default_onto(Path("."), "origin/main"), "origin/main")
 
+    def test_default_onto_falls_back_to_anykyty_when_main_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_git(root, "init", "-q", "-b", "AnyKyty")
+            run_git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "kyty")
+            self.assertEqual(rebase_verify.default_onto(root), "AnyKyty")
+            tip = run_git(root, "rev-parse", "HEAD").strip()
+            run_git(root, "update-ref", "refs/remotes/origin/AnyKyty", tip)
+            self.assertEqual(rebase_verify.default_onto(root), "origin/AnyKyty")
+            run_git(root, "update-ref", "refs/remotes/upstream/AnyKyty", tip)
+            self.assertEqual(rebase_verify.default_onto(root), "upstream/AnyKyty")
+            run_git(root, "update-ref", "refs/heads/main", tip)
+            self.assertEqual(rebase_verify.default_onto(root), "main")
+
     def test_commits_and_people_count_the_commits_between_two_refs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

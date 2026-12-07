@@ -346,6 +346,31 @@ def fetch(base, prs):
     return fetch_heads(base_commit(base), prs)
 
 
+def default_base():
+    for remote in ("upstream", "origin"):
+        try:
+            target = git("symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD").strip()
+        except (subprocess.CalledProcessError, OSError):
+            continue
+        branch = target.removeprefix(f"{remote}/")
+        if branch and branch != "HEAD":
+            return branch
+    for ref, branch in (
+        ("refs/remotes/upstream/main", "main"),
+        ("refs/remotes/origin/main", "main"),
+        ("refs/heads/main", "main"),
+        ("refs/remotes/upstream/AnyKyty", "AnyKyty"),
+        ("refs/remotes/origin/AnyKyty", "AnyKyty"),
+        ("refs/heads/AnyKyty", "AnyKyty"),
+    ):
+        try:
+            git("rev-parse", "--verify", "--quiet", f"{ref}^0")
+            return branch
+        except (subprocess.CalledProcessError, OSError):
+            continue
+    return "main"
+
+
 def base_commit(base):
     return git("ls-remote", "--exit-code", f"https://github.com/{REPO}.git", f"refs/heads/{base}").split()[0]
 
@@ -1124,7 +1149,7 @@ def main_status(names, ref):
     return status
 
 
-def lookup_report(names, found, status, prs, blob):
+def lookup_report(names, found, status, prs, blob, base="main"):
     lines = [
         "PS5 exports only. Internal functions and instruction opcodes are not checked.",
         "Inspect candidate pull requests and run --branch <branch> to check file and line overlaps.",
@@ -1135,9 +1160,9 @@ def lookup_report(names, found, status, prs, blob):
         lines.append(name)
         libraries = status.get(name, {})
         if libraries:
-            lines.extend(f"  main: {library} ({state})" for library, state in sorted(libraries.items()))
+            lines.extend(f"  {base}: {library} ({state})" for library, state in sorted(libraries.items()))
         else:
-            lines.append("  main: no matching PS5 export")
+            lines.append(f"  {base}: no matching PS5 export")
         numbers = sorted(found.get(name, ()))
         if numbers:
             lines.extend(f"  open: {pull(blob, number)} by {prs[number]['author']}: {prs[number].get('title', '')}" for number in numbers)
@@ -1169,7 +1194,7 @@ def main(argv=None):
         description="report open pull requests that overlap each other",
         epilog="The exports found in the base are cached by source blob in pr_overlap-exports.json inside the git "
                "directory; deleting that file only makes the next run slower.")
-    parser.add_argument("--base", default="main")
+    parser.add_argument("--base", default=None, help="base branch name (default: detected default branch or main)")
     parser.add_argument("--out", type=Path, help="write <number>.md for every open pull request (empty when clean)")
     parser.add_argument("--branch", help="check a local branch against the open pull requests instead")
     parser.add_argument("--names", nargs="+", metavar="NAME",
@@ -1187,15 +1212,16 @@ def main(argv=None):
     global REPO
     try:
         REPO = args.repo or upstream()
-        prs = open_prs(args.base)
-        BASE_REF = base_commit(args.base)
+        base = args.base or default_base()
+        prs = open_prs(base)
+        BASE_REF = base_commit(base)
         branch_sha = resolve_branch(args.branch) if args.branch else None
         fetch_heads(BASE_REF, prs)
         if args.names:
             found = pull_requests_with(args.names, prs, args.jobs)
             status = main_status(args.names, BASE_REF)
             blob = f'https://github.com/{REPO}/blob/{BASE_REF}'
-            print(lookup_report(args.names, found, status, prs, blob), end="")
+            print(lookup_report(args.names, found, status, prs, blob, base=base), end="")
             return 0
         if args.branch:
             sha = branch_sha

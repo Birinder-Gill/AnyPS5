@@ -103,6 +103,59 @@ class SyncResolveRemovedTests(unittest.TestCase):
         self.assertNotIn("conflict:", result.stdout)
         git(self.root, "commit", "-q", "-m", "merge")
 
+    def test_relocated_addition_under_removed_directory_is_dropped(self):
+        git(self.root, "checkout", "-q", "-b", "rename-base", "main~1")
+        for idx in range(6):
+            write(self.root, f"legacy/dir/keep_{idx}.cpp", f"int k{idx} = {idx};\n")
+        commit(self.root, "rename-base")
+        git(self.root, "checkout", "-q", "-b", "rename-theirs", "rename-base")
+        write(self.root, "legacy/dir/NewHeader.hpp", "int upstream_only = 1;\n")
+        write(self.root, "other/KeepUpstream.hpp", "int keep_me = 2;\n")
+        commit(self.root, "rename-theirs add")
+        git(self.root, "checkout", "-q", "-b", "rename-ours", "rename-base")
+        Path(self.root, "relocated/dir").mkdir(parents=True, exist_ok=True)
+        for idx in range(6):
+            git(self.root, "mv", f"legacy/dir/keep_{idx}.cpp", f"relocated/dir/keep_{idx}.cpp")
+        git(self.root, "rm", "-q", "legacy/a.cpp", "lib/Old.cpp")
+        commit(self.root, "rename-ours move")
+        git(self.root, "merge", "--no-commit", "--no-ff", "rename-theirs", check=False)
+        result = subprocess.run([sys.executable, "-I", str(TOOL)], cwd=self.root, capture_output=True, text=True)
+        self.assertIn("relocated/dir/NewHeader.hpp", result.stdout)
+        self.assertFalse(Path(self.root, "relocated/dir/NewHeader.hpp").exists())
+        self.assertTrue(Path(self.root, "other/KeepUpstream.hpp").exists())
+
+    def test_keep_ours_supports_globs_and_leaves_no_temp_dir(self):
+        write(self.root, ".github/sync-keep-ours-paths.txt", "docs/*.md\n")
+        git(self.root, "add", ".github/sync-keep-ours-paths.txt")
+        commit(self.root, "glob keep-ours")
+        result = self.resolve()
+        self.assertIn("conflicting hunks resolved to our side: docs/ENV.md", result.stdout)
+        self.assertFalse(Path(self.root, ".git-sync-keep-ours").exists())
+
+    def test_prune_fragments_drops_deleted_fragment_and_second_collision_path(self):
+        git(self.root, "checkout", "-q", "-b", "frag-base", "main~1")
+        write(self.root, "docs/dev/debt/libExample.md", "# libExample\n\n## Stubs\n\n- `Foo` (`Export.cpp:1`): existing\n")
+        write(self.root, "docs/dev/debt/changes/deleted-frag.md", "# libExample\n\n## add Stubs\n\n- `Bar` (`Export.cpp:2`): upstream\n")
+        write(self.root, "tools/debt_fold.py", (Path(TOOL).parent / "debt_fold.py").read_text(encoding="utf-8"))
+        write(self.root, "tools/check_conventions.py", "DEBT = 'docs/dev/debt.md'\nDEBT_CHANGES = 'docs/dev/debt/changes/'\nDEBT_DIR = 'docs/dev/debt/'\nimport re\nDEBT_TARGET = re.compile(r'\\(([^():]+)')\ndef debt_entries(): return []\n")
+        commit(self.root, "frag-base")
+        git(self.root, "checkout", "-q", "-b", "frag-theirs", "frag-base")
+        write(self.root, "docs/dev/debt/changes/deleted-frag.md", "# libExample\n\n## add Stubs\n\n- `Bar` (`Export.cpp:2`): upstream modified\n")
+        write(self.root, "docs/dev/debt/changes/z-theirs-collide.md", "# libExample\n\n## change `Foo`\n\n- `Foo` (`Export.cpp:1`): theirs\n")
+        commit(self.root, "frag-theirs")
+        git(self.root, "checkout", "-q", "-b", "frag-ours", "frag-base")
+        git(self.root, "rm", "-q", "docs/dev/debt/changes/deleted-frag.md")
+        write(self.root, "docs/dev/debt/changes/a-ours-collide.md", "# libExample\n\n## change `Foo`\n\n- `Foo` (`Export.cpp:1`): ours\n")
+        commit(self.root, "frag-ours")
+        git(self.root, "merge", "--no-commit", "--no-ff", "frag-theirs", check=False)
+        result = subprocess.run([sys.executable, "-I", str(TOOL), "--prune-fragments"], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("docs/dev/debt/changes/deleted-frag.md", result.stdout)
+        self.assertIn("docs/dev/debt/changes/z-theirs-collide.md", result.stdout)
+        self.assertFalse(Path(self.root, "docs/dev/debt/changes/deleted-frag.md").exists())
+        self.assertFalse(Path(self.root, "docs/dev/debt/changes/z-theirs-collide.md").exists())
+        self.assertTrue(Path(self.root, "docs/dev/debt/changes/a-ours-collide.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

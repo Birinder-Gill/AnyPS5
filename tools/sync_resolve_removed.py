@@ -1,13 +1,17 @@
 import argparse
 import fnmatch
+import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 RULES = ".github/sync-removed-paths.txt"
 FRAGMENTS = "docs/dev/debt/changes/"
 DEBT_FOLD = "tools/debt_fold.py"
 RESOLVE_OURS = ".github/sync-keep-ours-paths.txt"
+RM_BATCH_SIZE = 200
+FRAGMENT_PATH = re.compile(r"docs/dev/debt/changes/[^\s:]+\.md")
 
 
 def git(*args, check=True, text=True, stdin=None):
@@ -43,15 +47,39 @@ def head_files():
     return set(git("ls-tree", "-r", "--name-only", "-z", "HEAD").stdout.split("\0"))
 
 
-def unmerged():
-    stages = {}
+def unmerged_entries():
+    entries = {}
     for entry in git("ls-files", "-u", "-z").stdout.split("\0"):
         if not entry:
             continue
         meta, path = entry.split("\t", 1)
-        stage = int(meta.split()[2])
-        stages.setdefault(path, set()).add(stage)
-    return stages
+        _, sha, stage_text = meta.split()
+        stage = int(stage_text)
+        record = entries.setdefault(path, {"stages": set(), "theirs_sha": None})
+        record["stages"].add(stage)
+        if stage == 3:
+            record["theirs_sha"] = sha
+    return entries
+
+
+def unmerged():
+    return {path: info["stages"] for path, info in unmerged_entries().items()}
+
+
+def merge_head_tree():
+    if git("rev-parse", "--verify", "-q", "MERGE_HEAD", check=False).returncode != 0:
+        return {}, {}
+    by_path = {}
+    by_sha = {}
+    for entry in git("ls-tree", "-r", "-z", "MERGE_HEAD").stdout.split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        _, kind, sha = meta.split()
+        if kind == "blob":
+            by_path[path] = sha
+            by_sha.setdefault(sha, []).append(path)
+    return by_path, by_sha
 
 
 def staged_additions():
@@ -60,44 +88,59 @@ def staged_additions():
 
 
 def remove(paths):
-    for path in paths:
-        git("rm", "-q", "-f", "--", path)
+    for offset in range(0, len(paths), RM_BATCH_SIZE):
+        git("rm", "-q", "-f", "--", *paths[offset:offset + RM_BATCH_SIZE])
+
+
+def relocated_removed_source(path, info, present, rules, by_path, by_sha):
+    if path in present or info["stages"] != {3} or not info["theirs_sha"]:
+        return None
+    if path in by_path:
+        return None
+    name = Path(path).name
+    for source in by_sha.get(info["theirs_sha"], ()):
+        if Path(source).name == name and matches(rules, source):
+            return source
+    return None
 
 
 def resolve_removed(rules):
     present = head_files()
+    entries = unmerged_entries()
+    by_path, by_sha = merge_head_tree()
     removed = []
-    for path, stages in sorted(unmerged().items()):
-        if path in present or not matches(rules, path):
+    relocated = []
+    for path, info in sorted(entries.items()):
+        if path in present:
             continue
-        if 2 in stages:
-            continue
-        removed.append(path)
+        if matches(rules, path):
+            if 2 not in info["stages"]:
+                removed.append(path)
+        elif relocated_removed_source(path, info, present, rules, by_path, by_sha):
+            relocated.append(path)
     remove(removed)
+    remove(relocated)
     added = [path for path in staged_additions() if path not in present and matches(rules, path)]
     remove(added)
-    return removed, added
+    return removed, added + relocated
 
 
-def keep_ours(paths):
+def keep_ours(rules):
     resolved = []
     stages = unmerged()
-    for path in paths:
-        if path not in stages or not {1, 2, 3} <= stages[path]:
+    for path in sorted(stages):
+        if not matches(rules, path) or not {1, 2, 3} <= stages[path]:
             continue
         base, ours, theirs = (git("show", f":{stage}:{path}", text=False).stdout for stage in (1, 2, 3))
-        folder = Path(".git-sync-keep-ours")
-        folder.mkdir(exist_ok=True)
-        try:
+        with tempfile.TemporaryDirectory(prefix="anyps5-sync-keep-ours-") as directory:
+            folder = Path(directory)
             for name, data in (("base", base), ("ours", ours), ("theirs", theirs)):
                 (folder / name).write_bytes(data)
             subprocess.run(["git", "merge-file", "--ours", str(folder / "ours"), str(folder / "base"), str(folder / "theirs")],
                            capture_output=True)
-            Path(path).write_bytes((folder / "ours").read_bytes())
-        finally:
-            for child in folder.iterdir():
-                child.unlink()
-            folder.rmdir()
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((folder / "ours").read_bytes())
         git("add", "--", path)
         resolved.append(path)
     return resolved
@@ -105,19 +148,25 @@ def keep_ours(paths):
 
 def prune_fragments(present):
     removed = []
+    deleted_fragments = [
+        path for path, stages in sorted(unmerged().items())
+        if path.startswith(FRAGMENTS) and path.endswith(".md") and path not in present and 2 not in stages
+    ]
+    if deleted_fragments:
+        remove(deleted_fragments)
+        removed.extend(deleted_fragments)
     for _ in range(1000):
         result = subprocess.run([sys.executable, "-I", DEBT_FOLD, "--check"], capture_output=True, text=True)
-        findings = [line for line in (result.stdout + result.stderr).splitlines() if line.strip()]
-        target = None
-        for line in findings:
-            name = line.split(":", 1)[0]
-            if name.startswith(FRAGMENTS) and name not in present and Path(name).is_file():
-                target = name
-                break
-        if target is None:
+        findings = result.stdout + result.stderr
+        targets = sorted({
+            match.group(0)
+            for match in FRAGMENT_PATH.finditer(findings)
+            if match.group(0) not in present and Path(match.group(0)).is_file()
+        })
+        if not targets:
             break
-        remove([target])
-        removed.append(target)
+        remove(targets)
+        removed.extend(targets)
     return removed
 
 
