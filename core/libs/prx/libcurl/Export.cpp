@@ -254,15 +254,14 @@ std::unordered_map<CURL*, std::shared_ptr<EasyContext>> easies;
 struct EasyOptionTable {
     static constexpr std::size_t Buckets = 5;
     static constexpr std::size_t BucketStride = 512;
-    std::array<const curl_easyoption*, Buckets * BucketStride> canonicalFlat{};
-    std::array<const curl_easyoption*, Buckets * BucketStride> anyFlat{};
-    std::unordered_map<std::int32_t, const curl_easyoption*> canonicalOverflow;
-    std::unordered_map<std::int32_t, const curl_easyoption*> anyOverflow;
+    std::array<const curl_easyoption*, Buckets * BucketStride> flat{};
+    std::unordered_map<std::int32_t, const curl_easyoption*> overflow;
 };
 
 EasyOptionTable BuildEasyOptionTable() {
     EasyOptionTable table;
     for (const auto* opt = ::curl_easy_option_next(nullptr); opt != nullptr; opt = ::curl_easy_option_next(opt)) {
+        if ((opt->flags & CURLOT_FLAG_ALIAS) != 0) continue;
         const auto id = static_cast<std::int32_t>(opt->id);
         const std::int32_t bucket = id / 10000;
         const std::int32_t offset = id % 10000;
@@ -270,11 +269,9 @@ EasyOptionTable BuildEasyOptionTable() {
                             offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride;
         if (inFlat) {
             const std::size_t flatIndex = static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset);
-            if (!table.anyFlat[flatIndex]) table.anyFlat[flatIndex] = opt;
-            if ((opt->flags & CURLOT_FLAG_ALIAS) == 0 && !table.canonicalFlat[flatIndex]) table.canonicalFlat[flatIndex] = opt;
+            if (!table.flat[flatIndex]) table.flat[flatIndex] = opt;
         } else {
-            table.anyOverflow.try_emplace(id, opt);
-            if ((opt->flags & CURLOT_FLAG_ALIAS) == 0) table.canonicalOverflow.try_emplace(id, opt);
+            table.overflow.try_emplace(id, opt);
         }
     }
     return table;
@@ -291,22 +288,10 @@ const curl_easyoption* LookupCanonicalEasyOption(std::int32_t id) {
     const std::int32_t offset = id % 10000;
     if (id >= 0 && bucket >= 0 && static_cast<std::size_t>(bucket) < EasyOptionTable::Buckets &&
         offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride) {
-        return table.canonicalFlat[static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset)];
+        return table.flat[static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset)];
     }
-    const auto found = table.canonicalOverflow.find(id);
-    return found == table.canonicalOverflow.end() ? nullptr : found->second;
-}
-
-bool HasEasyOption(CURLoption option) {
-    const auto id = static_cast<std::int32_t>(option);
-    const auto& table = GetEasyOptionTable();
-    const std::int32_t bucket = id / 10000;
-    const std::int32_t offset = id % 10000;
-    if (id >= 0 && bucket >= 0 && static_cast<std::size_t>(bucket) < EasyOptionTable::Buckets &&
-        offset >= 0 && static_cast<std::size_t>(offset) < EasyOptionTable::BucketStride) {
-        return table.anyFlat[static_cast<std::size_t>(bucket) * EasyOptionTable::BucketStride + static_cast<std::size_t>(offset)] != nullptr;
-    }
-    return table.anyOverflow.contains(id);
+    const auto found = table.overflow.find(id);
+    return found == table.overflow.end() ? nullptr : found->second;
 }
 
 template<class T>
@@ -1355,7 +1340,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     case CURLOPT_SSL_CTX_DATA: throw std::invalid_argument("CURLOPT_SSL_CTX_DATA");
     default: break;
     }
-    if (!HasEasyOption(option)) return ::curl_easy_setopt(handle, option);
+    if (!LookupCanonicalEasyOption(static_cast<std::int32_t>(option))) return ::curl_easy_setopt(handle, option);
     auto context = FindEasy(handle);
     if (!context) throw std::invalid_argument("curl_easy_setopt: unknown easy handle");
     CURL_ARGS_START(guestOption);
