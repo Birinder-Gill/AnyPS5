@@ -569,6 +569,8 @@ BufferCache::DeviceRelease BufferCache::ReleaseDeviceMemory() {
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		m_pending_gpu_labels.clear();
 	}
+	m_hot_read_pages.clear();
+	m_pending_proactive_pages.clear();
 	DeviceRelease release;
 	if (m_guest_mirror != nullptr) release.mirror = m_guest_mirror->Teardown();
 	if (m_host_view != nullptr) release.imports = m_host_view->Teardown();
@@ -1273,12 +1275,42 @@ void BufferCache::NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end) {
 		if (found == m_guest_read_pages.end()) {
 			if (m_guest_read_pages.size() >= MaxGuestReadPages) {
 				found = std::ranges::min_element(m_guest_read_pages, {}, &GuestReadPage::read);
+				m_hot_read_pages.erase(found->page);
 			} else {
 				found = m_guest_read_pages.emplace(m_guest_read_pages.end());
 			}
 			found->page = page;
+			found->hits = 0;
 		}
 		found->read = read;
+		if (found->hits < UINT32_MAX) {
+			++found->hits;
+		}
+		if (found->hits >= 4) {
+			m_hot_read_pages.insert(page);
+		}
+	}
+}
+
+void BufferCache::NoteProactiveWrite(uint64_t vaddr, uint64_t size) {
+	if (size == 0 || m_hot_read_pages.empty()) {
+		return;
+	}
+	const auto end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	if (end - vaddr <= 256 * 1024) {
+		const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+		const auto last  = Common::AlignUp(end, TRACKER_PAGE_SIZE);
+		for (auto page = first; page < last; page += TRACKER_PAGE_SIZE) {
+			if (m_hot_read_pages.contains(page)) {
+				m_pending_proactive_pages.push_back(page);
+			}
+		}
+		return;
+	}
+	for (const auto page: m_hot_read_pages) {
+		if (page < end && vaddr < page + TRACKER_PAGE_SIZE) {
+			m_pending_proactive_pages.push_back(page);
+		}
 	}
 }
 
@@ -1334,7 +1366,11 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	}
 	if (followers) {
 		std::erase_if(m_guest_read_pages, [&](const GuestReadPage& entry) {
-			return entry.read + GuestReadPageLifetime < m_guest_reads;
+			if (entry.read + GuestReadPageLifetime < m_guest_reads) {
+				m_hot_read_pages.erase(entry.page);
+				return true;
+			}
+			return false;
 		});
 		for (const auto& entry: m_guest_read_pages) {
 			const auto page = entry.page;
@@ -3499,6 +3535,7 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 		}
 	}
 	if (m_mirror_dirty.empty()) {
+		RecordProactiveFeedback();
 		return;
 	}
 	if (!m_mirror) {
@@ -3536,6 +3573,118 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 	}
 	CopyMirror(*m_guest_mirror, native, m_mirror->Handle(), copies, MirrorCopy::Download);
 	m_mirror_dirty.clear();
+	vk::MemoryBarrier after {};
+	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+	                       {}, 1, &after, 0, nullptr, 0, nullptr);
+	RecordProactiveFeedback();
+}
+
+void BufferCache::RecordProactiveFeedback() {
+	if (m_pending_proactive_pages.empty() || m_resources == nullptr || m_storage == nullptr ||
+	    m_guest_mirror == nullptr) {
+		m_pending_proactive_pages.clear();
+		return;
+	}
+	static constexpr size_t   MaxPagesPerFlush = 8;
+	static constexpr uint64_t MaxBytesPerFlush = 16 * 1024;
+	std::sort(m_pending_proactive_pages.begin(), m_pending_proactive_pages.end());
+	m_pending_proactive_pages.erase(std::unique(m_pending_proactive_pages.begin(), m_pending_proactive_pages.end()),
+	                                m_pending_proactive_pages.end());
+	std::vector<uint64_t> candidates;
+	candidates.swap(m_pending_proactive_pages);
+	const auto mapping_epoch = m_resources->MappingEpoch();
+	std::vector<uint64_t> eligible;
+	eligible.reserve(candidates.size());
+	for (const auto page: candidates) {
+		if (!Holds(page, TRACKER_PAGE_SIZE) ||
+		    m_texture_cache.IsRegionRegistered(page, TRACKER_PAGE_SIZE) ||
+		    !m_resources->IsMapped(page, TRACKER_PAGE_SIZE)) {
+			continue;
+		}
+		eligible.push_back(page);
+	}
+	if (eligible.empty() || m_resources->MappingEpoch() != mapping_epoch) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	uint64_t                                   total_bytes = 0;
+	size_t                                     page_count  = 0;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		for (const auto page: eligible) {
+			if (page_count >= MaxPagesPerFlush || total_bytes >= MaxBytesPerFlush) {
+				break;
+			}
+			if (InFlightReadbackTick(page, page + TRACKER_PAGE_SIZE) != 0 ||
+			    !m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
+				continue;
+			}
+			bool added = false;
+			m_gpu_modified_ranges.ForEachInRange(page, TRACKER_PAGE_SIZE, [&](uint64_t first, uint64_t last) {
+				const auto bytes = last - first;
+				if (bytes == 0 || ((first | bytes) & 3u) != 0 || bytes > TRACKER_PAGE_SIZE ||
+				    bytes > CopyFeedback::SlotSize || bytes > MaxBytesPerFlush - total_bytes) {
+					return;
+				}
+				ranges.emplace_back(first, bytes);
+				total_bytes += bytes;
+				added = true;
+			});
+			if (added) {
+				++page_count;
+			}
+		}
+	}
+	if (ranges.empty() || m_resources->MappingEpoch() != mapping_epoch) {
+		return;
+	}
+	if (!m_copy_feedback) {
+		m_copy_feedback = std::make_unique<CopyFeedback>(m_graphics, m_scheduler);
+	}
+	auto& feedback = *m_copy_feedback;
+	auto& master   = m_scheduler.GetMasterSemaphore();
+	master.Refresh();
+	const auto completed = master.KnownGpuTick();
+	const auto tick      = m_scheduler.CurrentTick();
+	std::vector<vk::BufferCopy> copies;
+	copies.reserve(ranges.size());
+	for (const auto& [vaddr, size]: ranges) {
+		size_t selected = CopyFeedback::SlotCount;
+		for (unsigned evict = 0; evict < 2 && selected == CopyFeedback::SlotCount; ++evict) {
+			for (size_t n = 0; n < CopyFeedback::SlotCount; ++n) {
+				const auto  i    = (feedback.cursor + n) % CopyFeedback::SlotCount;
+				const auto& slot = feedback.slots[i];
+				if (slot.tick <= completed && (evict != 0 || slot.address == 0)) {
+					selected = i;
+					break;
+				}
+			}
+		}
+		if (selected == CopyFeedback::SlotCount) {
+			break;
+		}
+		auto& slot = feedback.slots[selected];
+		if (slot.address != 0 && feedback.Erase(slot.address)) {
+			feedback.Count(slot, -1);
+		}
+		InvalidateCopyFeedback(vaddr, size);
+		copies.push_back({m_guest_mirror->Offset(vaddr), selected * CopyFeedback::SlotSize, size});
+		slot = {vaddr, size, tick, mapping_epoch};
+		if (feedback.Insert(vaddr, selected)) {
+			feedback.Count(slot, 1);
+		}
+		feedback.cursor = (selected + 1) % CopyFeedback::SlotCount;
+	}
+	m_copy_feedback_entries = feedback.index.size();
+	if (copies.empty()) {
+		return;
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const auto native = command.Handle();
+	RecordMirrorDownload(*m_guest_mirror, native, feedback.download.Handle(), copies);
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
