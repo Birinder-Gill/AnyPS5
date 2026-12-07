@@ -131,30 +131,29 @@ void requireDescriptor(const AudioPropagationStructDescriptor* desc, std::uint32
     require(desc != nullptr && desc->id == id && desc->size == size, function);
 }
 
-template <typename Callback>
-void withValidatedAttributes(const Attribute* attributes, std::uint32_t count, const char* function, Callback&& onAllValidated) {
+template <typename TCallback>
+void withValidatedAttributes(const Attribute* attributes, std::uint32_t count, const char* function, TCallback&& onAllValidated) {
     require(count == 0 || attributes != nullptr, function);
     constexpr std::uint32_t kStackCap = 64;
     std::array<Attribute, kStackCap> stackAttrs{};
     std::vector<Attribute> heapAttrs;
-    Attribute* dst = stackAttrs.data();
-    if (count > kStackCap) {
-        heapAttrs.resize(count);
-        dst = heapAttrs.data();
-    }
+    const bool useHeap = count > kStackCap;
     constexpr std::uint32_t Chunk = 2048;
     for (std::uint32_t done = 0; done < count;) {
         const std::uint32_t step = std::min(Chunk, count - done);
+        if (useHeap) heapAttrs.resize(done + step);
+        Attribute* dst = useHeap ? heapAttrs.data() : stackAttrs.data();
         const int savedErrno = errno;
         const bool read = GuestCopyIn_nid_no_patch(dst + done, attributes + done, step * sizeof(Attribute));
         errno = savedErrno;
         require(read, function);
         done += step;
     }
+    const Attribute* attrs = useHeap ? heapAttrs.data() : stackAttrs.data();
     for (std::uint32_t index = 0; index < count; ++index) {
-        require(dst[index].value != nullptr && dst[index].valueSize != 0, function);
+        require(attrs[index].value != nullptr && attrs[index].valueSize != 0, function);
     }
-    onAllValidated(dst, count);
+    onAllValidated(attrs, count);
 }
 
 bool liveSystem(Registry& state, AudioPropagationHandle system) {
@@ -743,29 +742,33 @@ int APS5_VABI sceAudioPropagationResetAttributes(Attribute* attributes, std::uin
     constexpr std::uint32_t kStackAttrs = 64;
     std::array<Attribute, kStackAttrs> stackAttrs{};
     std::vector<Attribute> heapAttrs;
-    Attribute* attrBuf = stackAttrs.data();
-    if (count > kStackAttrs) {
-        heapAttrs.resize(count);
-        attrBuf = heapAttrs.data();
-    }
+    const bool useStack = count <= kStackAttrs;
     const auto address = reinterpret_cast<std::uintptr_t>(attributes);
     bool preloaded = false;
-    if (static_cast<std::size_t>(count) <= (UINTPTR_MAX - address) / sizeof(Attribute)) {
+    if (useStack && static_cast<std::size_t>(count) <= (UINTPTR_MAX - address) / sizeof(Attribute)) {
         const int savedErrno = errno;
-        preloaded = GuestCopyIn_nid_no_patch(attrBuf, attributes, static_cast<std::size_t>(count) * sizeof(Attribute));
+        preloaded = GuestCopyIn_nid_no_patch(stackAttrs.data(), attributes, static_cast<std::size_t>(count) * sizeof(Attribute));
         errno = savedErrno;
     }
     auto& state = registry();
     std::lock_guard lock(state.mutex);
+    if (!useStack) heapAttrs.reserve(std::min<std::uint32_t>(count, 2048u));
     for (std::uint32_t index = 0; index < count; ++index) {
+        Attribute* attrSlot = nullptr;
+        if (useStack) {
+            attrSlot = &stackAttrs[index];
+        } else {
+            heapAttrs.emplace_back();
+            attrSlot = &heapAttrs.back();
+        }
         if (!preloaded) {
             if (index > (UINTPTR_MAX - address) / sizeof(Attribute)) return ErrorInvalidArgument;
             const int savedErrno = errno;
-            const bool copied = GuestCopyIn_nid_no_patch(&attrBuf[index], reinterpret_cast<const void*>(address + static_cast<std::size_t>(index) * sizeof(Attribute)), sizeof(Attribute));
+            const bool copied = GuestCopyIn_nid_no_patch(attrSlot, reinterpret_cast<const void*>(address + static_cast<std::size_t>(index) * sizeof(Attribute)), sizeof(Attribute));
             errno = savedErrno;
             if (!copied) return ErrorInvalidArgument;
         }
-        const Attribute& attribute = attrBuf[index];
+        const Attribute& attribute = *attrSlot;
         if (!attribute.value) return ErrorNullPointer;
         if (attribute.id > 0x10000) {
             const bool handle = attribute.id == 0x10001 || attribute.id == 0x20000;
@@ -794,6 +797,7 @@ int APS5_VABI sceAudioPropagationResetAttributes(Attribute* attributes, std::uin
             return ErrorInvalidArgument;
         }
     }
+    const Attribute* attrBuf = useStack ? stackAttrs.data() : heapAttrs.data();
     for (std::uint32_t index = 0; index < count; ++index) {
         const Attribute& attribute = attrBuf[index];
         std::array<std::uint32_t, 4> value{};
