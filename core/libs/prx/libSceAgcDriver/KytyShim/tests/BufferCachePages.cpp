@@ -575,6 +575,64 @@ const char* CheckCallBytesRefuseGpuWrites(RenderContext& renderer, BufferCache& 
 	return nullptr;
 }
 
+const char* CheckWrittenMemoLockElisionAndLabelInvalidation(BufferCache& buffers, uint64_t block) {
+	const auto     range_a    = block + 11 * Page;
+	const auto     range_b    = block + 12 * Page;
+	const auto     label_addr = range_a + 16;
+	constexpr uint32_t Sentinel = 0x13572468u;
+	constexpr uint32_t LabelVal = 0x24681357u;
+	Libs::LibKernel::Memory::WriteBacking(label_addr, &Sentinel, sizeof(Sentinel));
+
+	const auto first  = buffers.ObtainRange(range_a, 256, true);
+	const auto second = buffers.ObtainRange(range_a, 256, true);
+	if (first != second || !buffers.IsRegionGpuModified(range_a, 256) || !buffers.HasGpuDirtyBytes(range_a, 256)) {
+		BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, range_a, Page, range_a, range_a + Page);
+		return "repeated written ObtainRange did not stay GPU-modified on WrittenMemo fast path";
+	}
+
+	BufferCache::GpuLabelToken token {};
+	if (!buffers.WriteGpuLabel(label_addr, &LabelVal, sizeof(LabelVal), &token) || token.seq == 0) {
+		BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, range_a, Page, range_a, range_a + Page);
+		return "WriteGpuLabel did not arm a pending label on a memoized written range";
+	}
+	(void)buffers.ObtainRange(range_a, 256, true);
+	buffers.CompleteGpuLabel(token);
+	uint32_t backing = 0;
+	if (!Libs::LibKernel::Memory::TryReadBacking(label_addr, &backing, sizeof(backing)) || backing != Sentinel ||
+	    !buffers.HasGpuDirtyBytes(label_addr, sizeof(uint32_t))) {
+		BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, range_a, Page, range_a, range_a + Page);
+		return "ObtainRange on a memoized written range failed to invalidate a pending GPU label";
+	}
+
+	(void)buffers.ObtainRange(range_b, 256, true);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, range_b, Page, range_b, range_b + Page);
+	if (!buffers.IsRegionGpuModified(range_a, 256)) {
+		BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, range_a, Page, range_a, range_a + Page);
+		return "an unrelated Subtract cleared GPU-modified tracking on range_a";
+	}
+	(void)buffers.ObtainRange(range_a, 256, true);
+	(void)buffers.ObtainRange(range_a, 256, true);
+	if (!buffers.IsRegionGpuModified(range_a, 256) || !buffers.HasGpuDirtyBytes(range_a, 256)) {
+		BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, range_a, Page, range_a, range_a + Page);
+		return "ObtainRange after unrelated Subtract lost GPU-modified state";
+	}
+
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, range_a, Page, range_a, range_a + Page);
+	if (buffers.IsRegionGpuModified(range_a, Page)) {
+		return "clearing range_a left GPU-modified tracking behind";
+	}
+	(void)buffers.ObtainRange(range_a, 256, true);
+	const bool readded = buffers.IsRegionGpuModified(range_a, 256) && buffers.HasGpuDirtyBytes(range_a, 256);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, range_a, Page, range_a, range_a + Page);
+	if (!readded) {
+		return "ObtainRange after clearing its own range did not re-add GPU-modified tracking";
+	}
+	if (buffers.IsRegionGpuModified(range_a, Page) || buffers.IsRegionGpuModified(range_b, Page)) {
+		return "the WrittenMemo lock-elision check left GPU-dirty pages behind";
+	}
+	return nullptr;
+}
+
 const char* CheckReadAheadReachesPagesBelow(CommandScheduler& scheduler, BufferCache& buffers, uint64_t block) {
 	const auto below = block + 8 * Page;
 	const auto fault = block + 10 * Page + 16;
@@ -759,6 +817,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckCallBytesRefuseGpuWrites(renderer, buffers, first));
+	}
+	if (failures == 0) {
+		failures += Report(CheckWrittenMemoLockElisionAndLabelInvalidation(buffers, BlockAt(address, 2)));
 	}
 	if (failures == 0) {
 		failures += Report(CheckReadAheadReachesPagesBelow(scheduler, buffers, BlockAt(address, 1)));
