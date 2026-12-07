@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
@@ -252,20 +251,6 @@ struct EasyContext {
 
 std::mutex contextMutex;
 std::unordered_map<CURL*, std::shared_ptr<EasyContext>> easies;
-std::atomic<std::uint64_t> easyEpoch{1};
-
-struct EasyCache {
-    std::uint64_t epoch = 0;
-    CURL* handle = nullptr;
-    EasyContext* context = nullptr;
-};
-
-thread_local EasyCache easyCache;
-
-void CacheEasy(CURL* easy, EasyContext* context, std::uint64_t epoch) {
-    easyCache = {epoch, easy, context};
-}
-
 struct EasyOptionTable {
     static constexpr std::size_t Buckets = 5;
     static constexpr std::size_t BucketStride = 512;
@@ -394,18 +379,6 @@ std::shared_ptr<EasyContext> FindEasy(CURL* easy) {
     std::lock_guard lock(contextMutex);
     const auto found = easies.find(easy);
     return found == easies.end() ? nullptr : found->second;
-}
-
-EasyContext* FindEasyRaw(CURL* easy) {
-    const auto epoch = easyEpoch.load(std::memory_order_acquire);
-    if (easyCache.handle == easy && easyCache.epoch == epoch) return easyCache.context;
-    std::lock_guard lock(contextMutex);
-    const auto lockedEpoch = easyEpoch.load(std::memory_order_relaxed);
-    const auto found = easies.find(easy);
-    if (found == easies.end()) return nullptr;
-    auto* raw = found->second.get();
-    CacheEasy(easy, raw, lockedEpoch);
-    return raw;
 }
 
 struct MimeCallback {
@@ -1090,23 +1063,18 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
     }
     if (!source) return CURL_PUSH_DENY;
     std::shared_ptr<EasyContext> copy;
-    std::uint64_t epoch = 0;
     try {
         copy = std::make_shared<EasyContext>(*source);
         {
             std::lock_guard lock(contextMutex);
             easies.insert_or_assign(easy, copy);
-            epoch = easyEpoch.load(std::memory_order_relaxed);
         }
-        CacheEasy(easy, copy.get(), epoch);
         CopyEasyMime(parent, easy);
         RebindEasy(easy, copy.get());
     } catch (const std::exception&) {
         ForgetEasyMime(easy);
         std::lock_guard lock(contextMutex);
         easies.erase(easy);
-        easyEpoch.fetch_add(1, std::memory_order_release);
-        if (easyCache.handle == easy) easyCache = {};
         return CURL_PUSH_DENY;
     }
     using Function = int (APS5_VABI*)(CURL*, CURL*, size_t, struct curl_pushheaders*, void*);
@@ -1115,8 +1083,6 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
         ForgetEasyMime(easy);
         std::lock_guard lock(contextMutex);
         easies.erase(easy);
-        easyEpoch.fetch_add(1, std::memory_order_release);
-        if (easyCache.handle == easy) easyCache = {};
     }
     return result;
 }
@@ -1390,7 +1356,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     default: break;
     }
     if (!HasEasyOption(option)) return ::curl_easy_setopt(handle, option);
-    auto* context = FindEasyRaw(handle);
+    auto context = FindEasy(handle);
     if (!context) throw std::invalid_argument("curl_easy_setopt: unknown easy handle");
     CURL_ARGS_START(guestOption);
     CURLcode result;
@@ -1403,7 +1369,7 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     case 3: result = ::curl_easy_setopt(handle, option, CURL_ARG(curl_off_t)); break;
     case 1:
     case 2:
-    case 4: result = SetEasyPointer(handle, option, CURL_ARG(void*), context); break;
+    case 4: result = SetEasyPointer(handle, option, CURL_ARG(void*), context.get()); break;
     default: result = CURLE_UNKNOWN_OPTION; break;
     }
     CURL_ARGS_END();
@@ -1444,8 +1410,6 @@ void APS5_VABI curl_easy_cleanup_nid_postfix(CURL* handle) {
     ForgetEasyMime(handle);
     std::lock_guard lock(contextMutex);
     easies.erase(handle);
-    easyEpoch.fetch_add(1, std::memory_order_release);
-    if (easyCache.handle == handle) easyCache = {};
 }
 
 std::int32_t APS5_VABI curl_mime_name_nid_postfix(curl_mimepart* part, const char* name) {
@@ -1463,17 +1427,14 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     auto* easy = ::curl_easy_duphandle(handle);
     if (!easy) return nullptr;
     std::shared_ptr<EasyContext> context;
-    std::uint64_t epoch = 0;
     try {
         context = std::make_shared<EasyContext>(*source);
         std::lock_guard lock(contextMutex);
         easies.insert_or_assign(easy, context);
-        epoch = easyEpoch.load(std::memory_order_relaxed);
     } catch (const std::bad_alloc&) {
         ::curl_easy_cleanup(easy);
         return nullptr;
     }
-    CacheEasy(easy, context.get(), epoch);
     CopyEasyMime(handle, easy);
     RebindEasy(easy, context.get());
     return easy;
@@ -1511,12 +1472,12 @@ std::int32_t APS5_VABI curl_mime_type_nid_postfix(curl_mimepart* part, const cha
 
 
 void APS5_VABI curl_easy_reset_nid_postfix(CURL* handle) {
-    auto* context = FindEasyRaw(handle);
+    auto context = FindEasy(handle);
     if (!context) throw std::invalid_argument("curl_easy_reset: unknown easy handle");
     ::curl_easy_reset(handle);
     ForgetEasyMime(handle);
     *context = EasyContext{};
-    BindEasy(handle, context);
+    BindEasy(handle, context.get());
 }
 
 CURL* APS5_VABI curl_easy_init_nid_postfix() {
@@ -1527,17 +1488,14 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
     auto* easy = ::curl_easy_init();
     if (!easy) return nullptr;
     std::shared_ptr<EasyContext> context;
-    std::uint64_t epoch = 0;
     try {
         context = std::make_shared<EasyContext>();
         std::lock_guard lock(contextMutex);
         easies.insert_or_assign(easy, context);
-        epoch = easyEpoch.load(std::memory_order_relaxed);
     } catch (const std::bad_alloc&) {
         ::curl_easy_cleanup(easy);
         return nullptr;
     }
-    CacheEasy(easy, context.get(), epoch);
     BindEasy(easy, context.get());
     return easy;
 }
