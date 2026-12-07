@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 static void Require(bool ok) { if (!ok) throw std::runtime_error("Incorrect call-site index"); }
 
@@ -56,6 +57,12 @@ int main() {
         try { resolver->ResolveCallSitesBatch(code, 0x100, {{std::numeric_limits<std::uint64_t>::max(), 1}}); }
         catch (const std::exception&) { rejected = true; }
         Require(rejected);
-        std::cout << "16 call-site index cases passed\n";
+        constexpr auto maxAddress = std::numeric_limits<std::uint64_t>::max();
+        Require(resolver->ResolveCallSitesBatch(code, maxAddress, {}).empty());
+        rejected = false;
+        try { resolver->ResolveCallSitesBatch(code, maxAddress, {{maxAddress, 1}}); }
+        catch (const std::exception& e) { rejected = std::string_view(e.what()) == "Relocation target range exceeds the address space"; }
+        Require(rejected);
+        std::cout << "18 call-site index cases passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

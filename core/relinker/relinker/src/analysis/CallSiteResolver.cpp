@@ -92,6 +92,7 @@ void CallSiteResolver::ensureIndex(const std::vector<std::uint8_t>& textSection,
         return;
 
     auto scanner = Codegen::MakeInstructionScanner({}, unwindRanges);
+    _cachedTextPtr = nullptr;
     _cachedTargetToInstr.clear();
     _cachedTargetToInstr.reserve(std::min<std::size_t>(textSection.size() / 64, 65536));
     scanner->VisitCodeSection(textSection, 0, textSection.size(), [&](const Codegen::InstructionMatch& m) {
@@ -106,9 +107,9 @@ void CallSiteResolver::ensureIndex(const std::vector<std::uint8_t>& textSection,
         _cachedTargetToInstr.emplace_back(target, m.Offset);
     });
     std::sort(_cachedTargetToInstr.begin(), _cachedTargetToInstr.end());
-    _cachedTextPtr = &textSection;
-    _cachedTextVAddr = textSectionVAddr;
     _cachedUnwindRanges = unwindRanges;
+    _cachedTextVAddr = textSectionVAddr;
+    _cachedTextPtr = &textSection;
 }
 
 std::vector<FileByteOffset> CallSiteResolver::lookupTargetRange(const FileByteOffset textSectionVAddr, const VirtualAddress targetAddress, const ByteCount targetSize) const {
@@ -134,14 +135,17 @@ std::vector<FileByteOffset> CallSiteResolver::ResolveCallSites(const std::vector
 }
 
 std::vector<std::vector<FileByteOffset>> CallSiteResolver::ResolveCallSitesBatch(const std::vector<std::uint8_t>& textSection, const FileByteOffset textSectionVAddr, const std::vector<CallSiteTargetRange>& targets, const std::vector<CodeRange>& unwindRanges) {
-    validateTextRange(textSection, textSectionVAddr);
-    for (const auto& target : targets)
+    if (targets.empty()) return {};
+    std::vector<std::vector<FileByteOffset>> results;
+    results.reserve(targets.size());
+    const auto& first = targets.front();
+    results.push_back(ResolveCallSites(textSection, textSectionVAddr, first.Address, first.Size, unwindRanges));
+    for (std::size_t i = 1; i < targets.size(); ++i) {
+        const auto& target = targets[i];
         validateTargetRange(target.Address, target.Size);
-    std::vector<std::vector<FileByteOffset>> results(targets.size());
-    if (textSection.empty() || targets.empty()) return results;
-    ensureIndex(textSection, textSectionVAddr, unwindRanges);
-    for (std::size_t i = 0; i < targets.size(); ++i)
-        results[i] = lookupTargetRange(textSectionVAddr, targets[i].Address, targets[i].Size);
+        results.push_back(textSection.empty() ? std::vector<FileByteOffset>{} :
+            lookupTargetRange(textSectionVAddr, target.Address, target.Size));
+    }
     return results;
 }
 
