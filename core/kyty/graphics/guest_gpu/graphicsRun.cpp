@@ -2603,14 +2603,14 @@ bool GuestGpu::Process(Submission& submission) {
 			const bool deferred_active = m_deferred_flush_count != 0;
 			if (m_batch_open) {
 				const bool can_defer_blocked = waiting_on_host || waiting_on_rewind;
-				const bool ready =
-				    HasReadyCommands(complete ? std::nullopt : std::optional<uint32_t> {m_current_queue});
 				bool flush = false;
 				if (submission.yielded) {
 					flush = deferred_active && !CanDeferFlush(true);
 				} else if (!waiting_for_sample && !complete && !waiting_on_rewind) {
 					flush = true;
 				} else if ((!waiting_for_sample && complete) || can_defer_blocked) {
+					const bool ready =
+					    HasReadyCommands(complete ? std::nullopt : std::optional<uint32_t> {m_current_queue});
 					if (deferred_active || can_defer_blocked) {
 						flush = !CanDeferFlush(ready);
 					} else {

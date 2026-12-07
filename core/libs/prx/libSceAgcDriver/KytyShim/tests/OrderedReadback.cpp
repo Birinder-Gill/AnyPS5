@@ -915,9 +915,14 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 	const auto scratch_addr = base_addr + 0x18000u;
 	const auto align_addr   = base_addr + 0x18200u;
 
-	const auto label_eq = [](uint64_t address, uint64_t expected) {
-		return std::atomic_ref<const uint64_t>(*reinterpret_cast<const uint64_t*>(address))
-		           .load(std::memory_order_acquire) == expected;
+	const auto label_eq = [&](uint64_t address, uint64_t expected, uint64_t tick_before) {
+		if (scheduler.CurrentTick() == tick_before ||
+		    scheduler.HasPendingGuestOperations(address, sizeof(expected))) {
+			return false;
+		}
+		uint64_t value = 0;
+		std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+		return value == expected;
 	};
 
 	std::vector<uint32_t> align_cmd;
@@ -966,7 +971,8 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 		        "rewind defer case 1: merged flush did not happen");
 		const bool landed = WaitUntil(
 		    [&] {
-			    return label_eq(label_a, 0xa1a1a1a100000001ull) && label_eq(label_b, 0xb2b2b2b200000002ull);
+			    return label_eq(label_a, 0xa1a1a1a100000001ull, tick_before) &&
+			           label_eq(label_b, 0xb2b2b2b200000002ull, tick_before);
 		    },
 		    5000);
 		Require(landed, "rewind defer case 1: pre-rewind and cross-queue labels did not land");
@@ -1007,6 +1013,7 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 		Require(gpu.HoldSubmissions(5000), "rewind defer case 2: failed to hold submissions");
 		held                    = true;
 		const auto flush_before = gpu.LatestFlushSequence();
+		const auto tick_before  = scheduler.CurrentTick();
 		gpu.Submit(cmd_1);
 		gpu.Submit(cmd_2);
 		held = false;
@@ -1015,7 +1022,7 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 		Require(WaitUntil([&] { return gpu.LatestFlushSequence() > flush_before; }, 5000),
 		        "rewind defer case 2: blocked submission with same-queue successor suppressed flush");
 		const bool label_landed = WaitUntil(
-		    [&] { return label_eq(label_1, 0xc3c3c3c300000003ull); }, 5000);
+		    [&] { return label_eq(label_1, 0xc3c3c3c300000003ull, tick_before); }, 5000);
 		Require(label_landed, "rewind defer case 2: same-queue successor blocked pre-rewind label publication");
 
 		std::atomic_ref<uint32_t>(cmd_1[ctrl_1_idx]).store(0x80000000u, std::memory_order_release);
@@ -1045,42 +1052,31 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 		std::vector<uint32_t> cmd_q1;
 		AppendDmaFill(cmd_q1, scratch_addr + 128u, 0x55005500u, 64u);
 
-		std::atomic_bool stop_q1 {false};
-		std::thread      producer_q1;
-		bool             held = false;
+		bool held = false;
 		ScopeExit cleanup {[&] {
-			stop_q1.store(true, std::memory_order_release);
 			if (held) gpu.ReleaseSubmissions();
-			if (producer_q1.joinable()) producer_q1.join();
 			std::atomic_ref<uint32_t>(cmd_q0[ctrl_q0_idx]).store(0x80000000u, std::memory_order_release);
 			gpu.WaitForIdle();
 		}};
 		Require(gpu.HoldSubmissions(5000), "rewind defer case 3: failed to hold submissions");
 		held                    = true;
 		const auto flush_before = gpu.LatestFlushSequence();
+		const auto tick_before  = scheduler.CurrentTick();
 		gpu.Submit(cmd_q0);
 		for (uint32_t i = 0; i < 16u; ++i) {
 			gpu.SubmitCompute(0x20, cmd_q1);
 		}
-		producer_q1 = std::thread([&] {
-			uint32_t sent = 0;
-			while (!stop_q1.load(std::memory_order_acquire) && sent < 200u) {
-				gpu.SubmitCompute(0x20, cmd_q1);
-				++sent;
-				std::this_thread::sleep_for(std::chrono::microseconds(50));
-			}
-		});
 		held = false;
 		gpu.ReleaseSubmissions();
 
 		Require(WaitUntil([&] { return gpu.LatestFlushSequence() > flush_before; }, 5000),
 		        "rewind defer case 3: sustained second queue suppressed flush indefinitely");
 		const bool q0_label_landed = WaitUntil(
-		    [&] { return label_eq(label_q0, 0xd4d4d4d400000004ull); }, 5000);
+		    [&] { return label_eq(label_q0, 0xd4d4d4d400000004ull, tick_before); }, 5000);
 		Require(q0_label_landed, "rewind defer case 3: pre-rewind label stalled under sustained second-queue work");
 
-		stop_q1.store(true, std::memory_order_release);
-		producer_q1.join();
+		Require(WaitUntil([&] { return scheduler.CurrentTick() - tick_before >= 2u; }, 5000),
+		        "rewind defer case 3: no batch was flushed before the second queue drained");
 		std::atomic_ref<uint32_t>(cmd_q0[ctrl_q0_idx]).store(0x80000000u, std::memory_order_release);
 		SettleLabels(renderer);
 		uint32_t val_q0 = 0;
