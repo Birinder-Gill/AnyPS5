@@ -321,6 +321,7 @@ private:
 		SlotDemand              demand;
 		std::vector<std::pair<uint32_t, uint32_t>> probe_index;
 		bool                                       probe_index_dirty = true;
+		uint32_t                                   probe_scans       = 0;
 		bool                    full         = true;
 		bool                    clear        = true;
 		bool                    discover     = true;
