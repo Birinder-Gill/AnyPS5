@@ -14,11 +14,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -809,13 +813,13 @@ private:
 	class Memo {
 	public:
 		std::pair<uint32_t, bool> TryEmplace(const Inst* inst, uint32_t context, uint32_t index) {
-			if ((m_count + 1u) * 2u > m_slots.size()) Grow();
+			if ((m_count + 1u) * 2u > Capacity()) Grow();
 			const auto [slot, found] = Find(inst, context);
 			if (!found) {
-				m_slots[slot] = {inst, context, index};
+				Data()[slot] = {inst, context, index};
 				m_count++;
 			}
-			return {m_slots[slot].index, !found};
+			return {Data()[slot].index, !found};
 		}
 
 	private:
@@ -824,35 +828,74 @@ private:
 			uint32_t    context = 0;
 			uint32_t    index   = 0;
 		};
+		[[nodiscard]] Slot*       Data() { return m_overflow.empty() ? m_inline.data() : m_overflow.data(); }
+		[[nodiscard]] const Slot* Data() const { return m_overflow.empty() ? m_inline.data() : m_overflow.data(); }
+		[[nodiscard]] size_t      Capacity() const { return m_overflow.empty() ? m_inline.size() : m_overflow.size(); }
+
 		[[nodiscard]] std::pair<size_t, bool> Find(const Inst* inst, uint32_t context) const {
-			const auto mask = m_slots.size() - 1u;
-			auto hash = (reinterpret_cast<uintptr_t>(inst) >> 4u) * 0x9e3779b97f4a7c15ull;
-			hash      = (hash ^ (hash >> 32u)) + uint64_t {context} * 0xc2b2ae3d27d4eb4full;
+			const auto  mask  = Capacity() - 1u;
+			const auto* slots = Data();
+			auto        hash  = (reinterpret_cast<uintptr_t>(inst) >> 4u) * 0x9e3779b97f4a7c15ull;
+			hash              = (hash ^ (hash >> 32u)) + uint64_t {context} * 0xc2b2ae3d27d4eb4full;
 			for (auto slot = static_cast<size_t>(hash) & mask;; slot = (slot + 1u) & mask) {
-				const auto& entry = m_slots[slot];
+				const auto& entry = slots[slot];
 				if (entry.inst == nullptr) return {slot, false};
 				if (entry.inst == inst && entry.context == context) return {slot, true};
 			}
 		}
 		void Grow() {
-			auto old = std::exchange(m_slots, std::vector<Slot>(std::max<size_t>(256u, m_slots.size() * 2u)));
-			for (const auto& entry: old) {
-				if (entry.inst != nullptr) m_slots[Find(entry.inst, entry.context).first] = entry;
+			const size_t      old_cap = Capacity();
+			const size_t      new_cap = old_cap * 2u;
+			std::vector<Slot> next(new_cap);
+			const size_t      mask = new_cap - 1u;
+			const Slot*       old  = Data();
+			for (size_t i = 0; i < old_cap; ++i) {
+				if (old[i].inst == nullptr) continue;
+				for (auto slot = static_cast<size_t>(
+				         ((reinterpret_cast<uintptr_t>(old[i].inst) >> 4u) * 0x9e3779b97f4a7c15ull ^
+				          ((reinterpret_cast<uintptr_t>(old[i].inst) >> 4u) * 0x9e3779b97f4a7c15ull >> 32u)) +
+				         uint64_t {old[i].context} * 0xc2b2ae3d27d4eb4full) & mask;;
+				     slot = (slot + 1u) & mask) {
+					if (next[slot].inst == nullptr) {
+						next[slot] = old[i];
+						break;
+					}
+				}
 			}
+			m_overflow = std::move(next);
 		}
 
-		std::vector<Slot> m_slots;
-		size_t            m_count = 0;
+		std::array<Slot, 32> m_inline {};
+		std::vector<Slot>    m_overflow;
+		size_t               m_count = 0;
 	};
+	struct BaseSlot {
+		uint64_t first  = 0;
+		uint64_t second = 0;
+		uint32_t slot   = 0;
+	};
+	uint32_t& EmplaceBase(uint64_t first, uint64_t second) {
+		for (auto& entry: m_bases) {
+			if (entry.first == first && entry.second == second) return entry.slot;
+		}
+		m_bases.push_back({first, second, 0u});
+		return m_bases.back().slot;
+	}
+	uint32_t FindBaseSlot(uint64_t first, uint64_t second) const {
+		for (const auto& entry: m_bases) {
+			if (entry.first == first && entry.second == second) return entry.slot;
+		}
+		EXIT("missing SRT base slot\n");
+	}
 	Memo                                              m_memo;
 	std::vector<Value>                                m_outputs;
 	std::vector<std::vector<uint32_t>>                m_output_gates;
-	std::map<std::pair<uint64_t, uint64_t>, uint32_t> m_bases;
+	std::vector<BaseSlot>                             m_bases;
 	std::deque<Stub>                                  m_stubs;
 	Xbyak::Label                                      m_ret;
 	uint32_t m_shader_base = 0, m_page_cache = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
-	bool     m_body = true;
+	bool     m_body = true, m_has_guest_load = false;
 	std::vector<uint32_t> m_flat_slots;
 	std::vector<uint8_t>  m_zero_tested;
 	std::vector<uint32_t> m_gpu_control;
@@ -1296,9 +1339,11 @@ void WalkerCompiler::Layout() {
 		const size_t skip = op == ValueOpcode::LoadBufferU32 ? 1u : 0u;
 		const bool read = op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
 		                  op == ValueOpcode::LoadBufferU32;
-		if (read && node.result == Operand {Kind::Node, index} && node.args.size() > skip + 2u &&
-		    node.args[skip].kind == Kind::UserData && node.args[skip + 1].kind == Kind::UserData) {
-			m_bases.try_emplace({node.args[skip].value, node.args[skip + 1].value}, 0u);
+		if (read && node.result == Operand {Kind::Node, index} && node.args.size() > skip + 2u) {
+			m_has_guest_load = true;
+			if (node.args[skip].kind == Kind::UserData && node.args[skip + 1].kind == Kind::UserData) {
+				EmplaceBase(node.args[skip].value, node.args[skip + 1].value);
+			}
 		}
 	}
 	m_reach = offset;
@@ -1310,8 +1355,11 @@ void WalkerCompiler::Layout() {
 	}
 	m_states_end = offset;
 	offset       = (offset + 7u) & ~7u;
-	for (auto& [pair, slot]: m_bases) {
-		slot = offset;
+	std::ranges::sort(m_bases, [](const BaseSlot& a, const BaseSlot& b) {
+		return std::tie(a.first, a.second) < std::tie(b.first, b.second);
+	});
+	for (auto& entry: m_bases) {
+		entry.slot = offset;
 		offset += 8u;
 	}
 	m_plan.srt_captures = offset;
@@ -1566,7 +1614,7 @@ void WalkerCompiler::EmitRead(const Node& node, uint32_t index) {
 		const auto offset   = folded ? Xbyak::RegExp(static_cast<size_t>(constant))
 		                             : c.r9 + static_cast<size_t>(immediate);
 		if (args[0].kind == Kind::UserData && args[1].kind == Kind::UserData) {
-			c.mov(c.rax, c.qword[At(m_bases.at({args[0].value, args[1].value}))]);
+			c.mov(c.rax, c.qword[At(FindBaseSlot(args[0].value, args[1].value))]);
 		} else {
 			Base(args[0], args[1]);
 		}
@@ -1869,13 +1917,15 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	std::deque<Xbyak::Label> exits;
 	c.add(c.rdx, m_bias);
 	c.mov(c.qword[At(m_shader_base)], c.rcx);
-	for (const auto& [pair, slot]: m_bases) {
-		Base({Kind::UserData, pair.first}, {Kind::UserData, pair.second});
-		c.mov(c.qword[At(slot)], c.rax);
+	for (const auto& entry: m_bases) {
+		Base({Kind::UserData, entry.first}, {Kind::UserData, entry.second});
+		c.mov(c.qword[At(entry.slot)], c.rax);
 	}
-	for (uint32_t slot = 0; slot < WalkerPageCacheSlots; ++slot) {
-		c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)))], -1);
-		c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)) + 8u)], 0);
+	if (m_has_guest_load) {
+		for (uint32_t slot = 0; slot < WalkerPageCacheSlots; ++slot) {
+			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)))], -1);
+			c.mov(c.qword[At(m_page_cache + slot * static_cast<uint32_t>(sizeof(WalkerCachedPage)) + 8u)], 0);
+		}
 	}
 	Zero(m_reach, m_states_end - m_reach);
 	c.lea(c.r8, c.ptr[At(m_plan.srt_captures)]);
@@ -1971,29 +2021,35 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			for (const auto slot: blocks[block].srt_reads) flat(slot);
 			c.L(skip);
 		}
-		std::vector<std::vector<uint32_t>> active_blocks(sources.size() + m_plan.info.images.size());
-		for (uint32_t block = 0; block < blocks.size(); ++block) {
-			for (const auto id: blocks[block].sources) {
-				if (id < sources.size() && (active_blocks[id].empty() || active_blocks[id].back() != block)) {
-					active_blocks[id].push_back(block);
+		if (blocks.empty()) {
+			for (uint32_t index = 0; index < sources.size() + m_plan.info.images.size(); ++index) {
+				c.mov(c.byte[At(ActiveOffset(m_plan) + index)], 1);
+			}
+		} else {
+			std::vector<std::vector<uint32_t>> active_blocks(sources.size() + m_plan.info.images.size());
+			for (uint32_t block = 0; block < blocks.size(); ++block) {
+				for (const auto id: blocks[block].sources) {
+					if (id < sources.size() && (active_blocks[id].empty() || active_blocks[id].back() != block)) {
+						active_blocks[id].push_back(block);
+					}
+				}
+				for (const auto id: blocks[block].images) {
+					if (id >= m_plan.info.images.size()) continue;
+					auto& dst = active_blocks[sources.size() + id];
+					if (dst.empty() || dst.back() != block) dst.push_back(block);
 				}
 			}
-			for (const auto id: blocks[block].images) {
-				if (id >= m_plan.info.images.size()) continue;
-				auto& dst = active_blocks[sources.size() + id];
-				if (dst.empty() || dst.back() != block) dst.push_back(block);
+			for (uint32_t index = 0; index < active_blocks.size(); ++index) {
+				const auto& list   = active_blocks[index];
+				const auto  active = c.byte[At(ActiveOffset(m_plan) + index)];
+				if (list.empty()) {
+					c.mov(active, 1);
+					continue;
+				}
+				c.mov(c.al, c.byte[At(m_reach + list[0])]);
+				for (size_t i = 1; i < list.size(); ++i) c.or_(c.al, c.byte[At(m_reach + list[i])]);
+				c.mov(active, c.al);
 			}
-		}
-		for (uint32_t index = 0; index < active_blocks.size(); ++index) {
-			const auto& list   = active_blocks[index];
-			const auto  active = c.byte[At(ActiveOffset(m_plan) + index)];
-			if (list.empty()) {
-				c.mov(active, 1);
-				continue;
-			}
-			c.mov(c.al, c.byte[At(m_reach + list[0])]);
-			for (size_t i = 1; i < list.size(); ++i) c.or_(c.al, c.byte[At(m_reach + list[i])]);
-			c.mov(active, c.al);
 		}
 		for (uint32_t source = 0; source < sources.size(); ++source) {
 			if (gates[source].empty()) continue;
@@ -2042,8 +2098,6 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	}
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures * 2u, 0u);
 	m_plan.srt_user_data = m_user_data;
-	c.readyRE();
-	EXIT_IF(Xbyak::GetError() != 0);
 }
 
 }
@@ -2108,15 +2162,116 @@ static Xbyak::Allocator* WalkerCode() {
 	return &allocator;
 }
 #else
+class WalkerCodeAllocator final: public Xbyak::Allocator {
+public:
+	static constexpr size_t PageSize       = 4096u;
+	static constexpr size_t SlabPages      = 16u;
+	static constexpr size_t MaxLargeCached = 8u;
+
+	~WalkerCodeAllocator() override {
+		std::lock_guard lock(m_mutex);
+		for (const auto& [ptr, size]: m_slabs) {
+			munmap(ptr, size);
+		}
+		for (const auto& [ptr, size]: m_large_free) {
+			munmap(ptr, size);
+		}
+		for (const auto& [ptr, size]: m_large) {
+			munmap(ptr, size);
+		}
+	}
+
+	uint8_t* alloc(size_t size) override {
+		const size_t aligned = (size + PageSize - 1u) & ~(PageSize - 1u);
+		if (aligned == 0u) return nullptr;
+		std::lock_guard lock(m_mutex);
+		if (aligned == PageSize) {
+			if (m_free_4k.empty()) {
+				void* slab = mmap(nullptr, PageSize * SlabPages, PROT_READ | PROT_WRITE,
+				                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				if (slab == MAP_FAILED) return nullptr;
+				auto* base = static_cast<uint8_t*>(slab);
+				m_slabs.emplace_back(base, PageSize * SlabPages);
+				for (size_t i = SlabPages; i > 1u; --i) {
+					m_free_4k.push_back(base + (i - 1u) * PageSize);
+				}
+				return base;
+			}
+			uint8_t* page = m_free_4k.back();
+			m_free_4k.pop_back();
+			return page;
+		}
+		for (size_t i = 0; i < m_large_free.size(); ++i) {
+			if (m_large_free[i].second == aligned) {
+				auto* ptr = m_large_free[i].first;
+				m_large_free[i] = m_large_free.back();
+				m_large_free.pop_back();
+				m_large.emplace_back(ptr, aligned);
+				return ptr;
+			}
+		}
+		void* mem = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (mem == MAP_FAILED) return nullptr;
+		auto* ptr = static_cast<uint8_t*>(mem);
+		m_large.emplace_back(ptr, aligned);
+		return ptr;
+	}
+
+	void free(uint8_t* p) override {
+		if (p == nullptr) return;
+		std::lock_guard lock(m_mutex);
+		for (size_t i = 0; i < m_large.size(); ++i) {
+			if (m_large[i].first == p) {
+				const size_t size = m_large[i].second;
+				m_large[i] = m_large.back();
+				m_large.pop_back();
+				if (m_large_free.size() < MaxLargeCached) {
+					m_large_free.emplace_back(p, size);
+				} else {
+					munmap(p, size);
+				}
+				return;
+			}
+		}
+		m_free_4k.push_back(p);
+	}
+
+private:
+	std::mutex                               m_mutex;
+	std::vector<uint8_t*>                    m_free_4k;
+	std::vector<std::pair<uint8_t*, size_t>> m_slabs;
+	std::vector<std::pair<uint8_t*, size_t>> m_large_free;
+	std::vector<std::pair<uint8_t*, size_t>> m_large;
+};
+
 static Xbyak::Allocator* WalkerCode() {
-	return nullptr;
+	static WalkerCodeAllocator allocator;
+	return &allocator;
 }
 #endif
 
+static void EmitWalkerCode(ResourcePlan& plan, std::span<const Value> values) {
+	const size_t estimate = 4096u + plan.control_flow.size() * 192u +
+	                        plan.srt_reads.size() * 128u + plan.descriptor_sources.size() * 256u;
+	const size_t initial_size = (estimate + 4095u) & ~size_t {4095u};
+	Xbyak::ClearError();
+	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(initial_size, Xbyak::DontSetProtectRWE, WalkerCode());
+	WalkerCompiler(plan, *plan.srt_code).Compile(values);
+	if (Xbyak::GetError() == Xbyak::ERR_CODE_IS_TOO_BIG) {
+		Xbyak::ClearError();
+		plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(initial_size * 4u, Xbyak::AutoGrow, WalkerCode());
+		WalkerCompiler(plan, *plan.srt_code).Compile(values);
+		plan.srt_code->readyRE();
+		EXIT_IF(Xbyak::GetError() != 0);
+		return;
+	}
+	EXIT_IF(plan.srt_code->hasUndefinedLabel() || Xbyak::GetError() != 0);
+	EXIT_IF(!plan.srt_code->setProtectModeRE(false));
+}
+
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 	if (values.empty()) FindRefreshableSources(plan);
-	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow, WalkerCode());
-	WalkerCompiler(plan, *plan.srt_code).Compile(values);
+	EmitWalkerCode(plan, values);
 }
 
 void DeferSrtWalker(ResourcePlan& plan) {
@@ -2153,8 +2308,7 @@ void ReadySrtWalker(const ResourcePlan& plan) {
 	std::call_once(*plan.srt_deferred, [&plan] {
 		const auto start = std::chrono::steady_clock::now();
 		auto& owner    = const_cast<ResourcePlan&>(plan);
-		owner.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow, WalkerCode());
-		WalkerCompiler(owner, *owner.srt_code).Compile({});
+		EmitWalkerCode(owner, {});
 		auto& counters = Counters();
 		if (t_walker_warmer) {
 			counters.ahead.fetch_add(1, std::memory_order_relaxed);
@@ -2336,11 +2490,9 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValue
 }
 
 struct RuntimeValueValidator::Impl {
-	explicit Impl(const ResourcePlan& program)
-	    : validators {RuntimeValidator(program, RuntimeValueType::Any),
-	                  RuntimeValidator(program, RuntimeValueType::Integer),
-	                  RuntimeValidator(program, RuntimeValueType::ImmutableInteger)} {}
-	std::array<RuntimeValidator, 3> validators;
+	explicit Impl(const ResourcePlan& program): m_program(program) {}
+	const ResourcePlan&                     m_program;
+	std::array<std::optional<RuntimeValidator>, 3> validators;
 };
 
 RuntimeValueValidator::RuntimeValueValidator(const ResourcePlan& program)
@@ -2349,7 +2501,11 @@ RuntimeValueValidator::RuntimeValueValidator(const ResourcePlan& program)
 RuntimeValueValidator::~RuntimeValueValidator() = default;
 
 bool RuntimeValueValidator::Validate(Value value, RuntimeValueType type) {
-	return m_impl->validators[static_cast<size_t>(type)].Run(value);
+	const auto index = static_cast<size_t>(type);
+	if (!m_impl->validators[index].has_value()) {
+		m_impl->validators[index].emplace(m_impl->m_program, type);
+	}
+	return m_impl->validators[index]->Run(value);
 }
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
