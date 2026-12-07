@@ -570,6 +570,8 @@ void ManyPagesAndGenerationReset() {
 	log.RecordLoad(reinterpret_cast<uint64_t>(&pages[19][1]), pages[19][1], IR::NoFlatSlot);
 	Check(log.StillValid() && log.Stale() == StaleRead::None,
 	      "revalidation after Clear accepts fresh reads on previously checked pages");
+}
+
 void MultiStageGraphicsFlatLoadRevalidation() {
 	struct alignas(64) Blob {
 		std::array<uint32_t, 0x100 / 4> header {};

@@ -309,6 +309,7 @@ struct PipelineCacheTestAccess {
 	                            const HW::Shader& shaders, DrawRenderState& state, bool prefer_generic)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		return cache.ResolveGraphicsPrograms(context, user_config, shaders, state, nullptr, prefer_generic);
+	}
 	static const ShaderModule* SeedGraphicsProgram(
 	    PipelineCache& cache, const ShaderParams& params, const ShaderPixelInputInfo& input,
 	    std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> plan,
