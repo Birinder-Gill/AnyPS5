@@ -667,6 +667,7 @@ void frameSegment(
     };
     std::vector<std::uint64_t> takenBits((segSize + 63) / 64, 0);
     std::vector<std::uint64_t> newTakenBits((segSize + 63) / 64, 0);
+    std::vector<std::pair<std::size_t, std::size_t>> newTaken;
     std::vector<std::pair<std::size_t, std::size_t>> extraTaken;
     std::vector<ExistingTaken> existingTaken;
     for (std::size_t index = 0; index < existing.size(); ++index) {
@@ -676,7 +677,7 @@ void frameSegment(
         const auto end = at + site.Length;
         existingTaken.push_back({at, end, index});
         markRangeBits(takenBits, at, end, segSize);
-        if (end > segSize) extraTaken.emplace_back(at, end);
+        if (end > segSize || end <= at) extraTaken.emplace_back(at, end);
     }
     std::sort(existingTaken.begin(), existingTaken.end(), [](const ExistingTaken& a, const ExistingTaken& b) {
         if (a.Begin != b.Begin) return a.Begin < b.Begin;
@@ -689,6 +690,7 @@ void frameSegment(
     const auto recordTaken = [&](const std::size_t begin, const std::size_t end) {
         markRangeBits(takenBits, begin, end, segSize);
         markRangeBits(newTakenBits, begin, end, segSize);
+        newTaken.emplace_back(begin, end);
         if (end > segSize) extraTaken.emplace_back(begin, end);
     };
     const auto overlapsExisting = [&](const std::size_t begin, const std::size_t end) {
@@ -700,7 +702,6 @@ void frameSegment(
         std::size_t BodyOffset;
     };
     const auto swallowedByExisting = [&](const std::size_t begin, const std::size_t end) -> std::optional<SwallowedAt> {
-        if (anyBitInRange(newTakenBits, begin, end, segSize)) return std::nullopt;
         const auto bound = std::lower_bound(existingTaken.begin(), existingTaken.end(), end, [](const ExistingTaken& range, const std::size_t value) { return range.Begin < value; });
         const auto count = static_cast<std::size_t>(bound - existingTaken.begin());
         std::size_t first = 0;
@@ -719,10 +720,15 @@ void frameSegment(
             }
             matchingIndices.push_back(candidate.SiteIndex);
         }
-        if (!hasRange || begin <= first || end > last) return std::nullopt;
+        if (!hasRange || begin <= first || end > last || last > segSize) return std::nullopt;
+        if (anyBitInRange(newTakenBits, begin, end, segSize) &&
+            std::any_of(newTaken.begin(), newTaken.end(), [&](const auto& range) {
+                return begin < range.second && range.first < end && !(range.first == first && range.second == last);
+            })) return std::nullopt;
         if (!extraTaken.empty() && std::any_of(extraTaken.begin(), extraTaken.end(), [&](const auto& range) { return begin < range.second && range.first < end && !(range.first == first && range.second == last); })) return std::nullopt;
         std::sort(matchingIndices.begin(), matchingIndices.end());
         for (const auto index : matchingIndices) {
+            if (index != matchingIndices.front()) break;
             const auto& site = existing[index];
             if (site.JoinBack != 0 || site.Length < kJumpBytes || site.OriginalBytes.size() != site.Length || site.Body.size() < kJumpBytes || site.ReturnBranchOffset > site.Body.size() - kJumpBytes || site.Body[site.ReturnBranchOffset] != kJumpBack[0]) continue;
             const auto tail = last - begin;
