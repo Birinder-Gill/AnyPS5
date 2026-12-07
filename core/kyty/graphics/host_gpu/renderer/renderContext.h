@@ -131,6 +131,10 @@ public:
 	void               MappedRanges(uint64_t vaddr, uint64_t size, RangeSet& out) const;
 	void               FreedByGame(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] bool IsMappedLocked(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] std::shared_lock<std::shared_mutex> TryLockMappedRangesShared() const {
+		return std::shared_lock<std::shared_mutex>(m_mapped_ranges_mutex, std::try_to_lock);
+	}
 	[[nodiscard]] uint64_t MappedRangesVersion() const noexcept;
 	[[nodiscard]] uint64_t MappingEpoch() const noexcept { return m_mapping_epoch.load(std::memory_order_acquire); }
 	[[nodiscard]] bool HasReadWatchers(uint64_t vaddr, uint64_t size) const noexcept {
@@ -149,6 +153,7 @@ public:
 	}
 #endif
 	[[nodiscard]] bool UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t size) const;
+	[[nodiscard]] bool UnmappedSinceLocked(uint64_t version, uint64_t vaddr, uint64_t size) const noexcept;
 	template <typename Fn>
 	[[nodiscard]] bool ForEachUnmapSince(uint64_t version, Fn&& fn) const {
 		std::shared_lock lock(m_mapped_ranges_mutex);
@@ -187,6 +192,7 @@ public:
 	void TriggerInterrupt(int event_id, uint32_t context_id);
 
 private:
+	friend struct BufferCacheTestAccess;
 	void ProfileFlip() noexcept;
 	void QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
 	void ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early);

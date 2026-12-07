@@ -23,6 +23,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -151,6 +152,7 @@ public:
 	[[nodiscard]] uint64_t ImportGeneration();
 	void ImportGuestMemory(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool GuestMemoryImported(uint64_t vaddr, uint64_t size) const { return m_host_view->Overlaps(vaddr, size); }
+	[[nodiscard]] bool SettleInFlightReadbacks(uint64_t vaddr, uint64_t size);
 	void ForgetGuestMemory(uint64_t vaddr, uint64_t size);
 	void EnsureRangeContents(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept { return buffer != nullptr && buffer == m_storage.get(); }
@@ -454,12 +456,17 @@ private:
 	struct GuestReadPage {
 		uint64_t page = 0;
 		uint64_t read = 0;
+		uint32_t hits = 0;
 	};
 	static constexpr size_t   MaxGuestReadPages     = 512;
 	static constexpr uint64_t GuestReadPageLifetime = 16384;
-	std::vector<GuestReadPage> m_guest_read_pages;
-	uint64_t                   m_guest_reads = 0;
-	void                       NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end);
+	std::vector<GuestReadPage>   m_guest_read_pages;
+	std::unordered_set<uint64_t> m_hot_read_pages;
+	std::vector<uint64_t>        m_pending_proactive_pages;
+	uint64_t                     m_guest_reads = 0;
+	void                         NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end);
+	void                         NoteProactiveWrite(uint64_t vaddr, uint64_t size);
+	void                         RecordProactiveFeedback();
 	void FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size);
 	void WaitReadbackQueueCopies();
 	void DrainHostCopies();
@@ -485,6 +492,9 @@ private:
 		NotePageWriteTick(vaddr, size);
 		if (m_pending_writes.empty() || m_pending_writes.back() != std::pair {vaddr, size}) {
 			m_pending_writes.emplace_back(vaddr, size);
+		}
+		if (!m_hot_read_pages.empty()) {
+			NoteProactiveWrite(vaddr, size);
 		}
 	}
 
@@ -518,6 +528,7 @@ private:
 	Buffer                                            m_null_buffer;
 	mutable std::mutex                                m_readback_state_mutex;
 	RangeSet                                          m_gpu_modified_ranges;
+	std::atomic<uint64_t>                             m_gpu_modified_remove_epoch {0};
 	std::map<uint64_t, uint64_t> m_wait_labels;
 	struct TraceWriters {
 		RangeSet shader;
@@ -624,6 +635,7 @@ private:
 		uint64_t seq     = 0;
 	};
 	std::vector<PendingGpuLabel>                      m_pending_gpu_labels;
+	std::atomic<uint32_t>                             m_pending_gpu_label_count {0};
 	uint64_t                                          m_gpu_label_seq          = 0;
 	void InvalidatePendingGpuLabelsLocked(uint64_t vaddr, uint64_t size) noexcept;
 	uint64_t                                          m_next_readback_batch    = 0;
@@ -791,12 +803,13 @@ private:
 	std::unique_ptr<std::array<StreamMemo, StreamMemoSlots>> m_stream_memo =
 	    std::make_unique<std::array<StreamMemo, StreamMemoSlots>>();
 	struct WrittenMemo {
-		uint64_t vaddr        = 0;
-		uint64_t size         = 0;
-		uint64_t cpu_epoch    = 0;
-		uint64_t gpu_epoch    = 0;
-		uint64_t region_epoch = 0;
-		uint64_t registration = 0;
+		uint64_t vaddr                     = 0;
+		uint64_t size                      = 0;
+		uint64_t cpu_epoch                 = 0;
+		uint64_t gpu_epoch                 = 0;
+		uint64_t region_epoch              = 0;
+		uint64_t registration              = 0;
+		uint64_t gpu_modified_remove_epoch = 0;
 		[[nodiscard]] bool Covers(const WrittenMemo& now) const noexcept {
 			return size != 0 && vaddr == now.vaddr && size == now.size && registration == now.registration &&
 			       ((cpu_epoch == now.cpu_epoch && gpu_epoch == now.gpu_epoch) ||

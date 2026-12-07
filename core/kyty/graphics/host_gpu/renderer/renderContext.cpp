@@ -608,12 +608,19 @@ void RenderContext::FreedByGame(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+bool RenderContext::IsMappedLocked(uint64_t vaddr, uint64_t size) const noexcept {
+	if (!GuestRange {vaddr, size}.Valid()) {
+		return false;
+	}
+	return m_mapped_ranges.Contains(vaddr, size);
+}
+
 bool RenderContext::IsMapped(uint64_t vaddr, uint64_t size) const noexcept {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		return false;
 	}
 	std::shared_lock lock(m_mapped_ranges_mutex);
-	return m_mapped_ranges.Contains(vaddr, size);
+	return IsMappedLocked(vaddr, size);
 }
 
 uint64_t RenderContext::MappedRangesVersion() const noexcept {
@@ -621,8 +628,7 @@ uint64_t RenderContext::MappedRangesVersion() const noexcept {
 	return m_mapped_ranges_version;
 }
 
-bool RenderContext::UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t size) const {
-	std::shared_lock lock(m_mapped_ranges_mutex);
+bool RenderContext::UnmappedSinceLocked(uint64_t version, uint64_t vaddr, uint64_t size) const noexcept {
 	if (version == m_mapped_ranges_version) {
 		return false;
 	}
@@ -635,6 +641,11 @@ bool RenderContext::UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t siz
 		}
 	}
 	return false;
+}
+
+bool RenderContext::UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t size) const {
+	std::shared_lock lock(m_mapped_ranges_mutex);
+	return UnmappedSinceLocked(version, vaddr, size);
 }
 
 bool RenderContext::AdmitMemory(uint64_t address, uint64_t size) {

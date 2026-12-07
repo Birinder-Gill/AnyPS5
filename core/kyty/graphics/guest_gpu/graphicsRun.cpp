@@ -4240,7 +4240,11 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			const void*    payload = data_sel == 1 ? static_cast<const void*>(&value32)
 			                                       : static_cast<const void*>(&data);
 			BufferCache::GpuLabelToken token {};
-			if (buffers.WriteGpuLabel(vaddr, payload, size, &token)) {
+			bool written = buffers.WriteGpuLabel(vaddr, payload, size, &token);
+			if (!written && buffers.SettleInFlightReadbacks(vaddr, size)) {
+				written = buffers.WriteGpuLabel(vaddr, payload, size, &token);
+			}
+			if (written) {
 				g_label_stats.gpu_ordered.fetch_add(1, std::memory_order_relaxed);
 				NoteLabelAddress(vaddr);
 				g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
