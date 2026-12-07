@@ -34,7 +34,7 @@ struct InflateResult {
 struct InflateDecoder {
     z_stream stream{};
     bool active = false;
-    std::array<Bytef, 65536> inputBuffer{};
+    std::array<Bytef, 16384> inputBuffer{};
     std::array<Bytef, 65536> outputBuffer{};
 
     ~InflateDecoder() { Destroy(); }
