@@ -805,6 +805,10 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 					buffers.FillBuffer(inflight_block, 64, FillPattern, false);
 					buffers.CommitWriteTicks();
 
+					auto allow_backing = std::make_shared<std::binary_semaphore>(0);
+					scheduler.DeferHostOperation([allow_backing] {
+						(void)allow_backing->try_acquire_for(std::chrono::seconds(5));
+					}, true);
 					TimelineGate readback_gate(graphics.device);
 					SubmitInfo   fill_submit;
 					fill_submit.AddWait(readback_gate.Handle(), ProducerSignal);
@@ -839,9 +843,11 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 						std::thread            releaser;
 						~ThreadCleanup() {
 							if (!signaled.load(std::memory_order_acquire)) gate.Signal(ProducerSignal);
-							release.release();
 							if (releaser.joinable()) releaser.join();
-							if (worker.joinable()) worker.join();
+							if (worker.joinable()) {
+								release.release();
+								worker.join();
+							}
 						}
 					} threads {readback_gate, release_gate};
 
@@ -873,6 +879,9 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 					Require(!BufferCacheTestAccess::HasActiveInFlightPublication(
 					            buffers, inflight_block, inflight_block + sizeof(Value32)),
 					        "superseded publication was still returned as active in-flight");
+					Require(!queue_read.publication->copied.load(std::memory_order_acquire),
+					        "WriteGpuLabel waited for backing publication after the readback GPU copy");
+					allow_backing->release();
 					queue_read.publication->copied.wait(false, std::memory_order_acquire);
 					uint32_t backing_before = 0;
 					Require(Libs::LibKernel::Memory::TryReadBacking(inflight_block, &backing_before,
@@ -918,6 +927,7 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 					std::atomic<bool>     regular_done {false};
 					struct PopCleanup {
 						std::binary_semaphore& release;
+						CommandScheduler&      scheduler;
 						std::atomic<bool>      released {false};
 						std::thread            unblocker;
 						~PopCleanup() {
@@ -925,14 +935,15 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 								release.release();
 							}
 							if (unblocker.joinable()) unblocker.join();
+							scheduler.Finish();
 						}
-					} pop_cleanup {prio_release};
+					} pop_cleanup {prio_release, scheduler};
 
 					const auto pop_tick = scheduler.CurrentTick();
 					scheduler.DeferHostOperation(
 					    [&] {
 						    prio_started.release();
-						    prio_release.acquire();
+						    (void)prio_release.try_acquire_for(std::chrono::seconds(5));
 						    prio_done.store(true, std::memory_order_release);
 					    },
 					    true);
@@ -940,7 +951,8 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 					    [&] { regular_done.store(true, std::memory_order_release); }, false);
 					scheduler.Flush();
 					scheduler.Wait(pop_tick);
-					prio_started.acquire();
+					Require(prio_started.try_acquire_for(std::chrono::seconds(5)),
+					        "priority operation did not start");
 
 					scheduler.PopPendingOperations();
 					Require(!prio_done.load(std::memory_order_acquire),
@@ -982,6 +994,7 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 					struct CrossTickCleanup {
 						std::binary_semaphore& r1;
 						std::binary_semaphore& r2;
+						CommandScheduler&      scheduler;
 						std::atomic<bool>      released1 {false};
 						std::atomic<bool>      released2 {false};
 						std::thread            t1_unblocker;
@@ -989,14 +1002,15 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 							if (!released1.exchange(true, std::memory_order_acq_rel)) r1.release();
 							if (!released2.exchange(true, std::memory_order_acq_rel)) r2.release();
 							if (t1_unblocker.joinable()) t1_unblocker.join();
+							scheduler.Finish();
 						}
-					} cross_cleanup {t1_release, t2_release};
+					} cross_cleanup {t1_release, t2_release, scheduler};
 
 					const auto t1 = scheduler.CurrentTick();
 					scheduler.DeferHostOperation(
 					    [&] {
 						    t1_started.release();
-						    t1_release.acquire();
+						    (void)t1_release.try_acquire_for(std::chrono::seconds(5));
 						    t1_done.store(true, std::memory_order_release);
 					    },
 					    true);
@@ -1005,13 +1019,14 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 					Require(t2 > t1, "Flush did not advance scheduler tick between T1 and T2");
 					scheduler.DeferHostOperation(
 					    [&] {
-						    t2_release.acquire();
+						    (void)t2_release.try_acquire_for(std::chrono::seconds(5));
 						    t2_done.store(true, std::memory_order_release);
 					    },
 					    true);
 					scheduler.Flush();
 					scheduler.Wait(t2);
-					t1_started.acquire();
+					Require(t1_started.try_acquire_for(std::chrono::seconds(5)),
+					        "T1 priority operation did not start");
 
 					cross_cleanup.t1_unblocker = std::thread([&] {
 						std::this_thread::sleep_for(std::chrono::milliseconds(10));
