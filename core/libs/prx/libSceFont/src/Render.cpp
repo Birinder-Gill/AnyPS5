@@ -97,7 +97,8 @@ void LoadKerning(FontState& state, float scaleW, float scaleH, std::uint32_t pre
     if (!face || FaceForCode(state, code, &glyph) != face) return;
     const auto charW = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleW * 64.0f));
     const auto charH = static_cast<FT_F26Dot6>(static_cast<std::int32_t>(scaleH * 64.0f));
-    SetStateFaceCharSize(state, face, charW, charH, 72, 72);
+    FT_Set_Char_Size(face, charW, charH, 72, 72);
+    InvalidateStateFaceSizeCache(state, face);
     FT_Vector delta{};
     FT_Get_Kerning(face, previousGlyph, glyph, FT_KERNING_DEFAULT, &delta);
     kerning->offsetX = static_cast<float>(delta.x) / 64.0f;

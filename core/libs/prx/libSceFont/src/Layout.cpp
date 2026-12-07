@@ -622,10 +622,18 @@ int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const Style
 }
 
 bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
+    auto* font = GetNativeFont(glyph.owner);
+    std::uint32_t previousFontLock = 0;
+    if (!AcquireFontLock(font, previousFontLock)) return false;
+    struct FontLock {
+        FontHandleNative* font;
+        std::uint32_t previous;
+        ~FontLock() { ReleaseFontLock(font, previous); }
+    };
+    const FontLock fontLock{font, previousFontLock};
+
     FontState* state = TryGetState(glyph.owner);
     if (!state || !state->face) return false;
-    const auto* font = GetNativeFont(glyph.owner);
-    if (font->magic != HANDLE_MAGIC) return false;
     FT_UInt glyphIndex = 0;
     const FT_Face face = FaceForCode(*state, glyph.codepoint, &glyphIndex);
     if (!face) return false;
