@@ -2168,19 +2168,6 @@ public:
 	static constexpr size_t SlabPages      = 16u;
 	static constexpr size_t MaxLargeCached = 8u;
 
-	~WalkerCodeAllocator() override {
-		std::lock_guard lock(m_mutex);
-		for (const auto& [ptr, size]: m_slabs) {
-			munmap(ptr, size);
-		}
-		for (const auto& [ptr, size]: m_large_free) {
-			munmap(ptr, size);
-		}
-		for (const auto& [ptr, size]: m_large) {
-			munmap(ptr, size);
-		}
-	}
-
 	uint8_t* alloc(size_t size) override {
 		const size_t aligned = (size + PageSize - 1u) & ~(PageSize - 1u);
 		if (aligned == 0u) return nullptr;
@@ -2191,7 +2178,6 @@ public:
 				                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 				if (slab == MAP_FAILED) return nullptr;
 				auto* base = static_cast<uint8_t*>(slab);
-				m_slabs.emplace_back(base, PageSize * SlabPages);
 				for (size_t i = SlabPages; i > 1u; --i) {
 					m_free_4k.push_back(base + (i - 1u) * PageSize);
 				}
@@ -2239,14 +2225,13 @@ public:
 private:
 	std::mutex                               m_mutex;
 	std::vector<uint8_t*>                    m_free_4k;
-	std::vector<std::pair<uint8_t*, size_t>> m_slabs;
 	std::vector<std::pair<uint8_t*, size_t>> m_large_free;
 	std::vector<std::pair<uint8_t*, size_t>> m_large;
 };
 
 static Xbyak::Allocator* WalkerCode() {
-	static WalkerCodeAllocator allocator;
-	return &allocator;
+	static auto* allocator = new WalkerCodeAllocator();
+	return allocator;
 }
 #endif
 

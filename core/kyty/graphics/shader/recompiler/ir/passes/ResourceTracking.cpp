@@ -2938,7 +2938,7 @@ private:
 		};
 		for (auto* header: m_program.blocks) {
 			for (auto& induction: *header) {
-				if (induction.GetOpcode() != ValueOpcode::Phi) continue;
+				if (induction.GetOpcode() != ValueOpcode::Phi && induction.GetOpcode() != ValueOpcode::Identity) continue;
 				const Inst* carried = nullptr;
 				uint32_t maximum = 0;
 				if (const auto* compare = DescendingLoop(Value(&induction), nullptr, maximum)) {
