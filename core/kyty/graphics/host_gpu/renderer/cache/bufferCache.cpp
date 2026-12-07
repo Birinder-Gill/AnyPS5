@@ -2225,6 +2225,20 @@ void BufferCache::RequestUnimportedRange(uint64_t vaddr, uint64_t size) {
 	m_host_view->ForEachGap(begin, end - begin, [this](uint64_t from, uint64_t to) { RequestDeviceRange(from, to - from); });
 }
 
+bool BufferCache::SettleInFlightReadbacks(uint64_t vaddr, uint64_t size) {
+	uint64_t tick = 0;
+	{
+		std::lock_guard readback_lock(m_readback_state_mutex);
+		tick = InFlightReadbackTick(vaddr, vaddr + size);
+	}
+	if (tick == 0 || tick >= m_scheduler.CurrentTick()) return false;
+	m_scheduler.Wait(tick);
+	m_scheduler.WaitPriorityOperations(tick);
+	std::lock_guard readback_lock(m_readback_state_mutex);
+	std::erase_if(m_inflight_readbacks, [tick](const InFlightReadback& readback) { return readback.tick <= tick; });
+	return true;
+}
+
 bool BufferCache::HasUnimportedLayout(uint64_t mapping_epoch) const noexcept {
 	if (m_host_view == nullptr || m_host_view->HasRefreshableHoles()) return false;
 	return std::array<uint64_t, 3> {mapping_epoch, RegistrationEpoch(), m_host_view->Generation()} == m_unimported_layout;
