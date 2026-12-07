@@ -14,6 +14,8 @@ from pathlib import Path, PureWindowsPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import base_ref
 
+EXTRA_BASES = ("refs/remotes/upstream/AnyKyty", "refs/remotes/origin/AnyKyty", "refs/heads/AnyKyty")
+
 CPP =(".cpp", ".cc", ".cxx", ".c")
 DROP = ("-c", "-MD", "-MMD", "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
         "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
@@ -176,6 +178,28 @@ def index(build, root):
     for entry in entries(build):
         commands.setdefault(entry_key(entry, root, resolve), []).append(entry)
     return commands
+
+
+def ref_exists(root, ref):
+    return capture(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{ref}^0"]).returncode == 0
+
+
+def resolve_base(root, name=None):
+    if name:
+        return base_ref.resolve(root, name)
+    for head in ("refs/remotes/upstream/HEAD", "refs/remotes/origin/HEAD"):
+        sym = capture(["git", "-C", str(root), "symbolic-ref", "--quiet", head])
+        target = sym.stdout.strip()
+        if sym.returncode == 0 and target and ref_exists(root, target):
+            return target
+    try:
+        return base_ref.resolve(root, None)
+    except ValueError:
+        pass
+    for candidate in EXTRA_BASES:
+        if ref_exists(root, candidate):
+            return candidate
+    raise ValueError(f"no base branch found ({', '.join(base_ref.CANDIDATES + EXTRA_BASES)}); fetch the upstream remote or pass --base")
 
 
 def changed(root, base):
@@ -539,7 +563,7 @@ def main(argv=None):
                         help="a configured Ninja build directory of this checkout (default: build)")
     parser.add_argument("--jobs", type=positive_integer, default=1, metavar="N",
                         help="check up to N translation units concurrently; diagnostics retain input order (default 1)")
-    parser.add_argument("--base", help="branch the change is against (default: upstream/main, then origin/main, then main)")
+    parser.add_argument("--base", help="branch the change is against (default: remote HEAD, or main / AnyKyty)")
     parser.add_argument("paths", nargs="*", help="translation units to check instead of the changed ones")
     parser.add_argument("--dry-run", action="store_true", help="print planned syntax commands as JSON without executing a compiler")
     args = parser.parse_args(argv)
@@ -548,7 +572,7 @@ def main(argv=None):
         if args.paths:
             files = [Path(path) for path in args.paths]
         else:
-            base = base_ref.resolve(root, args.base)
+            base = resolve_base(root, args.base)
             files = [root / path for path in changed(root, base)]
             if not files:
                 print(json.dumps({"translation_units": []}) if args.dry_run else f"no changed translation unit against {base}")
