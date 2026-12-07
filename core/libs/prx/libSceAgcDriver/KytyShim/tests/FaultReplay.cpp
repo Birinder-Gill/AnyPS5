@@ -771,14 +771,14 @@ void StormRetirement() {
     std::uint64_t              backoff_now   = 1'000'000ull;
     const auto                 backoff_clock = [&] { return backoff_now; };
     constexpr std::uint64_t    BackoffPage   = 0x220000000ull;
-    const auto                 run_burst     = [&] {
+    const auto                 run_burst     = [&](std::uint64_t address) {
         for (std::uint64_t i = 0; i < Replay::ReplayStormTracker::Threshold; i++) {
             backoff_now += 1000;
-            if (backoff_tracker.ShouldRetire(BackoffPage, backoff_clock)) return true;
+            if (backoff_tracker.ShouldRetire(address, backoff_clock)) return true;
         }
         return false;
     };
-    Require(run_burst(), "initial burst did not retire");
+    Require(run_burst(BackoffPage), "initial burst did not retire");
     std::uint64_t last_retired = backoff_now;
     const std::array<std::uint64_t, 6> expected_cooldowns {
         50'000'000ull,  100'000'000ull, 200'000'000ull,
@@ -786,18 +786,21 @@ void StormRetirement() {
     };
     for (const auto cooldown : expected_cooldowns) {
         backoff_now = last_retired + cooldown - 10'000'000ull;
-        Require(!run_burst(), "page retired before adaptive backoff cooldown elapsed");
+        Require(!run_burst(BackoffPage), "page retired before adaptive backoff cooldown elapsed");
         backoff_now = last_retired + cooldown;
-        Require(run_burst(), "page did not retire once adaptive backoff cooldown elapsed");
+        Require(run_burst(BackoffPage), "page did not retire once adaptive backoff cooldown elapsed");
         last_retired = backoff_now;
     }
     backoff_now = last_retired + Replay::ReplayStormTracker::BackoffResetNs + 1'000'000ull;
-    Require(run_burst(), "page did not retire after quiet period exceeding backoff reset");
+    Require(run_burst(BackoffPage), "page did not retire after quiet period exceeding backoff reset");
     last_retired = backoff_now;
     backoff_now  = last_retired + Replay::ReplayStormTracker::CooldownNs - 10'000'000ull;
-    Require(!run_burst(), "page retired before base cooldown after backoff reset");
+    Require(!run_burst(BackoffPage), "page retired before base cooldown after backoff reset");
+    constexpr auto CollidingPage = BackoffPage ^ (0x101ull * PageSize);
+    Require(!run_burst(CollidingPage), "a colliding page erased the retirement cooldown");
+    Require(!run_burst(BackoffPage), "returning to the original page erased the retirement cooldown");
     backoff_now  = last_retired + Replay::ReplayStormTracker::CooldownNs;
-    Require(run_burst(), "adaptive backoff did not reset to base cooldown after quiet period");
+    Require(run_burst(BackoffPage), "adaptive backoff did not reset to base cooldown after quiet period");
 
     Replay::ReplayStormTracker live_tracker;
     g_storm_now.store(0, std::memory_order_relaxed);
