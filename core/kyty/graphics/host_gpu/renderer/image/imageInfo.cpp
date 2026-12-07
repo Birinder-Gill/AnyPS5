@@ -583,15 +583,9 @@ bool CoversColorMetadataSurface(const ImageInfo&        host,
 		return false;
 	}
 	const auto mapped = MapColorMetadataSubresource(host, view);
-	if (!mapped) {
+	if (!mapped || !host_metadata_base) {
 		return SameColorMetadataSurface(host.metadata, view.metadata) && host.data == view.data &&
 		       host.extent == view.extent && host.resources == view.resources;
-	}
-	if (!host_metadata_base) {
-		if (host.metadata.range.size != mapped->total_size) {
-			return false;
-		}
-		host_metadata_base = host.metadata.range.address;
 	}
 	if (*host_metadata_base != mapped->canonical_base) {
 		return false;

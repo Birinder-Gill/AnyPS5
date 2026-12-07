@@ -1897,6 +1897,8 @@ void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uin
 	          CoversColorMetadataSurface(shared_image.info, shared_image.color_metadata_base, sub1_tex.desc.info),
 	      "dcc subview: CoversColorMetadataSurface proves both slice metadata ranges");
 
+	Check(!CoversColorMetadataSurface(shared_image.info, std::nullopt, sub1_tex.desc.info),
+	      "dcc subview: covering bytes alone do not prove a subresource mapping");
 	auto swapped_sub0                   = sub0_tex.desc.info;
 	swapped_sub0.metadata.range.address = metadata + meta_slice;
 	auto swapped_sub1                   = sub1_tex.desc.info;
