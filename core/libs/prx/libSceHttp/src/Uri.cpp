@@ -514,38 +514,23 @@ int APS5_VABI sceHttpUriParse(SceHttpUriElement* out, const char* src_url, void*
 
     char* next = static_cast<char*>(pool);
     char* strings[7];
-    if (parts.pathSpace == parts.path.size() && size <= 1024) {
-        char packed[1024];
-        size_t offset = 0;
-        for (size_t i = 0; i < 7; ++i) {
-            strings[i] = next + offset;
-            if (!fields[i].empty()) std::memcpy(packed + offset, fields[i].data(), fields[i].size());
-            packed[offset + fields[i].size()] = '\0';
-            offset += spaces[i] + 1;
+    char segStack[512];
+    std::vector<char> segHeap;
+    for (size_t i = 0; i < 7; ++i) {
+        strings[i] = next;
+        const size_t len = fields[i].size();
+        char* segPtr = segStack;
+        if (len + 1 > sizeof(segStack)) {
+            segHeap.resize(len + 1);
+            segPtr = segHeap.data();
         }
+        if (len != 0) std::memcpy(segPtr, fields[i].data(), len);
+        segPtr[len] = '\0';
         const int savedErrno = errno;
-        const bool written = GuestCopyOut_nid_no_patch(pool, packed, size);
+        const bool written = GuestCopyOut_nid_no_patch(next, segPtr, len + 1);
         errno = savedErrno;
         if (!written) return ERROR_INVALID_VALUE;
-    } else {
-        char segStack[512];
-        std::vector<char> segHeap;
-        for (size_t i = 0; i < 7; ++i) {
-            strings[i] = next;
-            const size_t len = fields[i].size();
-            char* segPtr = segStack;
-            if (len + 1 > sizeof(segStack)) {
-                segHeap.resize(len + 1);
-                segPtr = segHeap.data();
-            }
-            if (len != 0) std::memcpy(segPtr, fields[i].data(), len);
-            segPtr[len] = '\0';
-            const int savedErrno = errno;
-            const bool written = GuestCopyOut_nid_no_patch(next, segPtr, len + 1);
-            errno = savedErrno;
-            if (!written) return ERROR_INVALID_VALUE;
-            next += spaces[i] + 1;
-        }
+        next += spaces[i] + 1;
     }
     SceHttpUriElement element;
     std::memset(static_cast<void*>(&element), 0, sizeof(element));
@@ -595,21 +580,10 @@ int APS5_VABI sceHttpUriCopy(SceHttpUriElement* out, const SceHttpUriElement* sr
 
     char* next = static_cast<char*>(pool);
     char* strings[5];
-    if (used <= 1024) {
-        char packed[1024];
-        size_t offset = 0;
-        for (size_t i = 0; i < 5; ++i) {
-            strings[i] = next + offset;
-            std::memcpy(packed + offset, values[i].c_str(), lengths[i] + 1);
-            offset += lengths[i] + 1;
-        }
-        if (!GuestCopyOut_nid_no_patch(pool, packed, used)) return ERROR_INVALID_VALUE;
-    } else {
-        for (size_t i = 0; i < 5; ++i) {
-            strings[i] = next;
-            if (!GuestCopyOut_nid_no_patch(next, values[i].c_str(), lengths[i] + 1)) return ERROR_INVALID_VALUE;
-            next += lengths[i] + 1;
-        }
+    for (size_t i = 0; i < 5; ++i) {
+        strings[i] = next;
+        if (!GuestCopyOut_nid_no_patch(next, values[i].c_str(), lengths[i] + 1)) return ERROR_INVALID_VALUE;
+        next += lengths[i] + 1;
     }
     SceHttpUriElement element;
     std::memset(static_cast<void*>(&element), 0, sizeof(element));
