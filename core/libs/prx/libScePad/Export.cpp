@@ -416,7 +416,7 @@ int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
  if (data == nullptr || num < 1 || num > 64) return PAD_ERROR_INVALID_ARG;
  if (!KnownHandle(handle) && !RemoteHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
- std::array<PadData, 64> localData{};
+ std::array<PadData, 64> localData;
  int count = 1;
  if (RemoteHandle(handle)) localData[0] = PadData{};
  else if (SpecialHandle(handle)) localData[0] = SpecialData();

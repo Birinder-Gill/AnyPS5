@@ -125,8 +125,20 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
 GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE5_IputES3_RSt8ios_basecPcm_nid_postfix(
     const GuestLocale::Facet*, GuestLocale::OutputIterator out, GuestLocale::IosBase* stream, char fill, char* digits, std::size_t count) {
     if (stream == nullptr || stream->locale == nullptr || *stream->locale == nullptr) throw std::invalid_argument("num_put<char>::_Iput: a stream without a locale");
-    std::string text(count, '\0');
-    if (count != 0 && !GuestCopyIn_nid_no_patch(text.data(), digits, count)) throw std::invalid_argument("num_put<char>::_Iput: an unreadable digit buffer");
+    if (count == 0) return LibcNumPutInteger_nid_no_patch(out, stream, fill, "", 0);
+    if (count <= 256) {
+        std::array<char, 256> buf{};
+        if (!GuestCopyIn_nid_no_patch(buf.data(), digits, count)) throw std::invalid_argument("num_put<char>::_Iput: an unreadable digit buffer");
+        return LibcNumPutInteger_nid_no_patch(out, stream, fill, buf.data(), count);
+    }
+    constexpr std::size_t Chunk = 64 * 1024;
+    std::string text;
+    for (std::size_t done = 0; done < count;) {
+        const std::size_t step = std::min(Chunk, count - done);
+        text.resize(done + step);
+        if (!GuestCopyIn_nid_no_patch(text.data() + done, digits + done, step)) throw std::invalid_argument("num_put<char>::_Iput: an unreadable digit buffer");
+        done += step;
+    }
     return LibcNumPutInteger_nid_no_patch(out, stream, fill, text.data(), count);
 }
 
