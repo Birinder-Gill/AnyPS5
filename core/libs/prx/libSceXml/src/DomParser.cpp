@@ -65,7 +65,7 @@ void StoreBigEndian(Bytes& out, std::size_t at, std::uint64_t value, int width) 
 
 int NameHash(View name) {
     int h = 0;
-    for (char c : name) h = ((h << 8) + static_cast<signed char>(c)) % 211;
+    for (char c : name) h = ((h * 256) + static_cast<signed char>(c)) % 211;
     return h;
 }
 
@@ -726,9 +726,8 @@ private:
             textScratch.clear();
         };
         while (i < n && src[i] != '<') {
-            const std::size_t nextAmp = src.find('&', i);
-            const std::size_t nextLt = src.find('<', i);
-            const std::size_t litEnd = std::min(nextAmp == NotFound ? n : nextAmp, nextLt == NotFound ? n : nextLt);
+            const std::size_t delimiter = src.find_first_of("&<", i);
+            const std::size_t litEnd = delimiter == NotFound ? n : delimiter;
             if (litEnd > i) {
                 textScratch.append(src.data() + i, litEnd - i);
                 i = litEnd;
