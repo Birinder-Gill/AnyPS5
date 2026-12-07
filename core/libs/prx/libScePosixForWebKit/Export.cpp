@@ -67,7 +67,7 @@ bool CopyGuestBytesPreservingErrno(void* destination, const void* source, std::s
 std::size_t HostPageSize();
 
 template<std::size_t StackCap>
-bool ReadGuestStringBuffered(const char* source, std::size_t maxLen, bool includeOverflowNulCheck,
+bool ReadGuestStringBuffered(const char* source, std::size_t maxLen,
     std::array<char, StackCap>& stackBuf, std::size_t& outLen, std::string& heapOut, bool& usedHeap) {
     outLen = 0;
     usedHeap = false;
@@ -78,13 +78,10 @@ bool ReadGuestStringBuffered(const char* source, std::size_t maxLen, bool includ
     std::array<char, 256> chunk;
     std::size_t offset = 0;
     for (;;) {
-        if (offset >= maxLen && !includeOverflowNulCheck) return false;
+        if (offset >= maxLen) return false;
         if (base > std::numeric_limits<std::uintptr_t>::max() - offset) return false;
         const std::uintptr_t current = base + offset;
-        const std::size_t remaining = includeOverflowNulCheck
-            ? (offset < maxLen ? maxLen - offset : std::size_t{0})
-            : (maxLen - offset);
-        if (remaining == 0) return false;
+        const std::size_t remaining = maxLen - offset;
         const std::size_t toPageEnd = pageSize - static_cast<std::size_t>(current % pageSize);
         const std::uintptr_t distToMax = std::numeric_limits<std::uintptr_t>::max() - current;
         const std::size_t avail = distToMax < std::numeric_limits<std::size_t>::max()
@@ -123,7 +120,7 @@ bool ReadGuestCString(const char* source, std::string& out) {
     std::array<char, 256> stackBuf;
     std::size_t len = 0;
     bool usedHeap = false;
-    if (!ReadGuestStringBuffered(source, MaxEnvStringLength, false, stackBuf, len, out, usedHeap)) {
+    if (!ReadGuestStringBuffered(source, MaxEnvStringLength, stackBuf, len, out, usedHeap)) {
         out.clear();
         return false;
     }
@@ -345,8 +342,8 @@ int APS5_VABI fnmatch_nid_postfix(const char* pattern, const char* string, int f
     bool patOnHeap = false;
     bool strOnHeap = false;
     constexpr std::size_t kMaxUnbounded = std::numeric_limits<std::size_t>::max();
-    if (!ReadGuestStringBuffered(pattern, kMaxUnbounded, false, patStack, patLen, patHeap, patOnHeap) ||
-        !ReadGuestStringBuffered(string, kMaxUnbounded, false, strStack, strLen, strHeap, strOnHeap)) {
+    if (!ReadGuestStringBuffered(pattern, kMaxUnbounded, patStack, patLen, patHeap, patOnHeap) ||
+        !ReadGuestStringBuffered(string, kMaxUnbounded, strStack, strLen, strHeap, strOnHeap)) {
         throw std::invalid_argument("fnmatch: unreadable pattern or string");
     }
     const char* patPtr = patOnHeap ? patHeap.c_str() : patStack.data();
@@ -361,7 +358,7 @@ char* APS5_VABI strcasestr_nid_postfix(const char* text, const char* needle) {
         std::string needleHeap;
         std::size_t needleSize = 0;
         bool needleOnHeap = false;
-        if (!ReadGuestStringBuffered(needle, std::numeric_limits<std::size_t>::max(), false,
+        if (!ReadGuestStringBuffered(needle, std::numeric_limits<std::size_t>::max(),
                 needleStack, needleSize, needleHeap, needleOnHeap)) {
             return nullptr;
         }
@@ -548,7 +545,7 @@ int GetenvNp_nid_no_patch(const char* name, char* buffer, std::size_t size) {
     std::string nameHeap;
     std::size_t nameLen = 0;
     bool nameOnHeap = false;
-    if (!ReadGuestStringBuffered(name, MaxEnvStringLength, false, nameStack, nameLen, nameHeap, nameOnHeap))
+    if (!ReadGuestStringBuffered(name, MaxEnvStringLength, nameStack, nameLen, nameHeap, nameOnHeap))
         throw std::invalid_argument("getenv_np requires a readable name");
     const char* namePtr = nameOnHeap ? nameHeap.c_str() : nameStack.data();
     std::string moduleValue;
@@ -642,7 +639,7 @@ int APS5_VABI setenv_np(const char* name, const char* value, int overwrite) {
     std::size_t nameLen = 0;
     bool nameOnHeap = false;
     std::string valueCopy;
-    if (!ReadGuestStringBuffered(name, MaxEnvStringLength, false, nameStack, nameLen, nameHeap, nameOnHeap) ||
+    if (!ReadGuestStringBuffered(name, MaxEnvStringLength, nameStack, nameLen, nameHeap, nameOnHeap) ||
         !ReadGuestCString(value, valueCopy)) {
         throw std::invalid_argument("setenv_np: unreadable name or value");
     }
@@ -656,9 +653,9 @@ int APS5_VABI setenv_np(const char* name, const char* value, int overwrite) {
     }
     for (auto& entry : ModuleEnvTable()) {
         if (!entry.used) {
-            entry.used = true;
             entry.name.assign(nameView.data(), nameView.size());
             entry.value = std::move(valueCopy);
+            entry.used = true;
             return 0;
         }
     }
