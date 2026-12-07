@@ -198,6 +198,7 @@ public:
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] bool CanRetireReplayPage(uint64_t address) const noexcept;
 	[[nodiscard]] bool TryReadAheadMirrored(uint64_t vaddr, void* data, uint64_t size) const noexcept;
 	struct ReadbackBulkStore {
 		uint64_t begin;
@@ -360,6 +361,7 @@ public:
 	void NoteDeviceAddressUse(BdaWriteTracking tracking = BdaWriteTracking::Unknown) noexcept {
 		if (tracking != BdaWriteTracking::ExplicitRanges) NoteHeapShaderWrites();
 		m_device_address_pending = true;
+		NoteDeviceAddressWriteTick();
 		m_device_address_epoch.fetch_add(1, std::memory_order_release);
 	}
 
@@ -479,6 +481,7 @@ private:
 		}
 		if (m_copy_feedback_entries != 0) InvalidateCopyFeedback(vaddr, size);
 		NoteHeapTransfer(vaddr, size, writer);
+		NotePageWriteTick(vaddr, size);
 		if (m_pending_writes.empty() || m_pending_writes.back() != std::pair {vaddr, size}) {
 			m_pending_writes.emplace_back(vaddr, size);
 		}
@@ -543,11 +546,19 @@ private:
 	};
 	static constexpr size_t                       GpuLineSlots   = size_t {1} << 20u;
 	static constexpr size_t                       GpuLineProbes  = 16;
-	static constexpr size_t                       GpuDwordSlots  = size_t {1} << 14u;
+	static constexpr size_t                       GpuDwordSlots  = size_t {1} << 16u;
 	static constexpr size_t                       GpuDwordWays   = 8;
 	static constexpr size_t                       GpuLineRanges  = 64;
+	static constexpr size_t                       PageWriteTickSlots = 4096;
 	std::unique_ptr<GpuLineSlot[]>                m_gpu_line_slots  = std::make_unique<GpuLineSlot[]>(GpuLineSlots);
 	std::unique_ptr<GpuDwordSlot[]>               m_gpu_dword_slots = std::make_unique<GpuDwordSlot[]>(GpuDwordSlots);
+	std::array<std::atomic<uint64_t>, PageWriteTickSlots> m_page_write_ticks {};
+	std::array<std::atomic<uint64_t>, PageWriteTickSlots> m_page_label_ticks {};
+	std::atomic<uint64_t>                         m_bulk_write_tick {0};
+	std::atomic<uint64_t>                         m_device_address_write_tick {0};
+	void                                          NotePageWriteTick(uint64_t vaddr, uint64_t size) noexcept;
+	void                                          NotePageLabelTick(uint64_t vaddr, uint64_t size) noexcept;
+	void                                          NoteDeviceAddressWriteTick() noexcept;
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_current_ranges {};
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_ever_ranges {};
 	std::atomic<bool>                             m_gpu_line_overflow {false};
