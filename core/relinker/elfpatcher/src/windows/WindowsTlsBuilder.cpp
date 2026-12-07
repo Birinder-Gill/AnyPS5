@@ -128,11 +128,6 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
     std::uint32_t minExecRva = std::numeric_limits<std::uint32_t>::max();
     std::uint32_t maxExecRva = 0;
     for (const auto& header : headers) {
-        if (header.Type == 7) {
-            if (tls != nullptr)
-                throw Domain::RelinkerException("Multiple ELF TLS segments");
-            tls = &header;
-        }
         if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize > 0) {
             try {
                 const auto startRva = image.GetRva(header.MappedAddress, 1);
@@ -164,25 +159,31 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
     const auto findInteriorBranchTarget = [&](const std::uint32_t rva, const std::size_t length) -> std::optional<std::uint32_t> {
         if (length <= 1)
             return std::nullopt;
-        if (useBranchBitset && rva >= minExecRva && static_cast<std::uint64_t>(rva - minExecRva) + length <= execSpan) {
-            const auto startBit = static_cast<std::size_t>(rva + 1 - minExecRva);
-            const auto endBit = static_cast<std::size_t>(rva - minExecRva) + length;
-            for (auto bit = startBit; bit < endBit; ++bit) {
-                if ((branchTargetBits[bit >> 6] & (std::uint64_t{1} << (bit & 63))) != 0)
-                    return minExecRva + static_cast<std::uint32_t>(bit);
+        const auto begin = static_cast<std::uint64_t>(rva) + 1;
+        const auto end = static_cast<std::uint64_t>(rva) + length;
+        std::optional<std::uint32_t> found;
+        if (useBranchBitset) {
+            const auto bitmapBegin = std::max<std::uint64_t>(begin, minExecRva);
+            const auto bitmapEnd = std::min(end, minExecRva + execSpan);
+            for (auto address = bitmapBegin; address < bitmapEnd; ++address) {
+                const auto bit = static_cast<std::size_t>(address - minExecRva);
+                if ((branchTargetBits[bit >> 6] & (std::uint64_t{1} << (bit & 63))) != 0) {
+                    found = static_cast<std::uint32_t>(address);
+                    break;
+                }
             }
-            if (overflowBranchTargets.empty())
-                return std::nullopt;
         }
+        if (overflowBranchTargets.empty() || (useBranchBitset && begin >= minExecRva && end <= minExecRva + execSpan))
+            return found;
         if (!overflowSorted) {
             std::sort(overflowBranchTargets.begin(), overflowBranchTargets.end());
             overflowBranchTargets.erase(std::unique(overflowBranchTargets.begin(), overflowBranchTargets.end()), overflowBranchTargets.end());
             overflowSorted = true;
         }
         const auto target = std::upper_bound(overflowBranchTargets.begin(), overflowBranchTargets.end(), rva);
-        if (target != overflowBranchTargets.end() && *target < rva + length)
+        if (target != overflowBranchTargets.end() && *target < end && (!found || *target < *found))
             return *target;
-        return std::nullopt;
+        return found;
     };
 
     const auto needsFullDecode = [](const std::uint8_t* ptr, const std::size_t remaining) {
@@ -211,6 +212,11 @@ PeDirectory WindowsTlsBuilder::Build(const std::vector<std::uint8_t>& source, co
     const auto instrTotal = std::max<std::size_t>(instructions.size(), 1);
     const bool hasProgress = static_cast<bool>(progress);
     for (const auto& header : headers) {
+        if (header.Type == 7) {
+            if (tls != nullptr)
+                throw Domain::RelinkerException("Multiple ELF TLS segments");
+            tls = &header;
+        }
         if (header.Type != 1 || (header.Flags & 1) == 0)
             continue;
         std::optional<std::uint32_t> fastBaseRva;
