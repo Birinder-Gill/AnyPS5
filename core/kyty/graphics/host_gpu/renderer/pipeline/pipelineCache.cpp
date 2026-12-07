@@ -4725,7 +4725,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				m_async_pending_compute.erase(job.module->id);
 			}
 		} else {
-			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, GraphicsProbe::Whole);
+			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, GraphicsProbe::CachedLibraries);
 			NoteReleasedReuse(cache_hit, "graphics", GraphicsPipelineKeyHash {}(job.key));
 			const bool ready = cache_hit && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 			if (ready) pipeline.stored = true;
@@ -5786,7 +5786,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #if defined(ANYPS5_KYTY)
 	if (TakeReleasedGraphics(key)) {
 		Pipeline   created;
-		const bool reused = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::Whole);
+		const bool reused = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::CachedLibraries);
 		NoteReleasedReuse(reused, "graphics", GraphicsPipelineKeyHash {}(key));
 		if (reused) {
 			created.stored           = true;
@@ -6216,7 +6216,7 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
 	{
 		StallScope stall(*this, "graphics-cache", shader_hash, "generic", false);
 		stall.Stages(stages);
-		made = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::Whole);
+		made = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::CachedLibraries);
 	}
 	if (released) NoteReleasedReuse(made, "graphics", GraphicsPipelineKeyHash {}(key));
 	{

@@ -147,6 +147,7 @@ public:
 	bool Link(PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key, const Stages& stages,
 	          LinkMode mode = LinkMode::Build);
 	[[nodiscard]] bool Linkable(const GraphicsPipelineKey& key, const Stages& stages);
+	[[nodiscard]] bool LibrariesOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
