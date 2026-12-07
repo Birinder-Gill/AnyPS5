@@ -358,6 +358,7 @@ public:
 	[[nodiscard]] const GuestHostView* GetGuestHostView() const noexcept { return m_host_view.get(); }
 	void BeginIndirectWrites() noexcept { m_indirect_writes_pending.fetch_add(1, std::memory_order_acq_rel); }
 	void EndIndirectWrites() noexcept { m_indirect_writes_pending.fetch_sub(1, std::memory_order_acq_rel); }
+	[[nodiscard]] bool IndirectWritesPending() const noexcept { return !MayMarkAhead(); }
 	void NoteDeviceAddressUse(BdaWriteTracking tracking = BdaWriteTracking::Unknown) noexcept {
 		if (tracking != BdaWriteTracking::ExplicitRanges) NoteHeapShaderWrites();
 		m_device_address_pending = true;

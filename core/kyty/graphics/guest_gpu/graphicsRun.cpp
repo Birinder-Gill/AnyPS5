@@ -1483,9 +1483,15 @@ void CommandProcessor::RunGarbageCollector() {
 void CommandProcessor::WaitForRewind(bool valid, const uint32_t* control) {
 	if (!valid && control != nullptr && g_current_execution != nullptr && !g_current_execution->m_rewind_polled) {
 		const auto address = reinterpret_cast<uint64_t>(control);
-		if ((m_pipeline == nullptr || m_pipeline->FindPendingWrite(address, sizeof(*control)) == nullptr) &&
-		    !GetScheduler().HasPendingGuestOperations(address, sizeof(*control)) &&
-		    !LibKernel::Memory::MayHaveGpuBytesAhead(address, sizeof(*control))) {
+		constexpr auto bytes = sizeof(*control);
+		const bool pending = m_pipeline != nullptr &&
+		    (m_pipeline->m_executed.Load() < m_pipeline->m_untracked_guest_write ||
+		     m_pipeline->FindPendingWrite(address, bytes) != nullptr);
+		const bool gpu_writable = GuestRange {address, bytes}.Valid() &&
+		    (m_renderer.GetBufferCache().IndirectWritesPending() ||
+		     m_renderer.GetTextureCache().MayHoldGpuModifiedImages(address, bytes) ||
+		     LibKernel::Memory::MayHaveGpuBytesAhead(address, bytes));
+		if (!pending && !gpu_writable && !GetScheduler().HasPendingGuestOperations(address, bytes)) {
 			Common::SpinWait spin(std::chrono::microseconds(20));
 			const auto value = g_current_execution->PollRewindOnce(*control, [&] { return spin.Spin(); });
 			EXIT_NOT_IMPLEMENTED((value & ~0x81000000u) != 0);
