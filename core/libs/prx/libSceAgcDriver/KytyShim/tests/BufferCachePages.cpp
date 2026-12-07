@@ -575,6 +575,37 @@ const char* CheckCallBytesRefuseGpuWrites(RenderContext& renderer, BufferCache& 
 	return nullptr;
 }
 
+const char* CheckQueryAroundBackingPageMatchesLegacy(RenderContext& renderer, BufferCache& buffers, uint64_t block) {
+	const auto written = block + Block - Page;
+	const auto clean   = block + Block - 2 * Page;
+	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+	const auto clean_q       = Libs::LibKernel::Memory::QueryAroundBackingPage(clean + 16);
+	const bool clean_fault   = Libs::LibKernel::Memory::MayFaultOnGpuRead(clean, Page);
+	const auto* clean_back   = Libs::LibKernel::Memory::FindAroundBackingPage(clean + 16);
+	(void)buffers.ObtainRange(written, 64, true);
+	const auto written_q     = Libs::LibKernel::Memory::QueryAroundBackingPage(written + 16);
+	const bool written_fault = Libs::LibKernel::Memory::MayFaultOnGpuRead(written, Page);
+	const auto* written_back = Libs::LibKernel::Memory::FindAroundBackingPage(written + 16);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, written, Page, written, written + Page);
+	const auto cleared_q     = Libs::LibKernel::Memory::QueryAroundBackingPage(written + 16);
+	const bool cleared_fault = Libs::LibKernel::Memory::MayFaultOnGpuRead(written, Page);
+	Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+	if (clean_q.gpu_owned != clean_fault || clean_q.gpu_owned || clean_q.backing != clean_back ||
+	    clean_q.backing != nullptr) {
+		return "QueryAroundBackingPage disagreed with legacy queries on a clean page";
+	}
+	if (written_q.gpu_owned != written_fault || !written_q.gpu_owned || written_q.backing != written_back) {
+		return "QueryAroundBackingPage disagreed with legacy queries on a GPU-written page";
+	}
+	if (cleared_q.gpu_owned != cleared_fault || cleared_q.gpu_owned || cleared_q.backing != nullptr) {
+		return "QueryAroundBackingPage stayed GPU-owned after clearing the GPU range";
+	}
+	if (buffers.IsRegionGpuModified(written, Page)) {
+		return "the QueryAroundBackingPage check left its page GPU-dirty";
+	}
+	return nullptr;
+}
+
 const char* CheckReadAheadReachesPagesBelow(CommandScheduler& scheduler, BufferCache& buffers, uint64_t block) {
 	const auto below = block + 8 * Page;
 	const auto fault = block + 10 * Page + 16;
@@ -759,6 +790,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckCallBytesRefuseGpuWrites(renderer, buffers, first));
+	}
+	if (failures == 0) {
+		failures += Report(CheckQueryAroundBackingPageMatchesLegacy(renderer, buffers, first));
 	}
 	if (failures == 0) {
 		failures += Report(CheckReadAheadReachesPagesBelow(scheduler, buffers, BlockAt(address, 1)));

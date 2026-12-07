@@ -196,7 +196,12 @@ void                   FinishReplayAfterReadback(bool replayed);
 bool                   MayBeGpuWritten(uint64_t vaddr, uint64_t size);
 bool                   HasGpuWrittenBytes(uint64_t vaddr, uint64_t size);
 bool                   TryReadAroundGpuWrites(uint64_t vaddr, void* data, uint64_t size);
-[[nodiscard]] const uint8_t* FindAroundBackingPage(uint64_t vaddr);
+struct AroundBackingPage {
+	bool           gpu_owned = false;
+	const uint8_t* backing   = nullptr;
+};
+[[nodiscard]] const uint8_t*    FindAroundBackingPage(uint64_t vaddr);
+[[nodiscard]] AroundBackingPage QueryAroundBackingPage(uint64_t vaddr);
 bool TryReadAroundGpuWritesOnPage(uint64_t vaddr, void* data, uint64_t size,
                                   const uint8_t* page_backing);
 [[nodiscard]] const uint8_t* FindAheadAroundBackingPage(uint64_t vaddr);
