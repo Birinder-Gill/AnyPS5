@@ -360,6 +360,7 @@ public:
 	uint64_t                       uploads                = 0;
 	uint64_t                       gpu_write_sequence     = 0;
 	uint64_t                       applied_clears_version = 0;
+	std::optional<uint64_t>        color_metadata_base;
 	std::vector<AppliedColorClear> applied_clears;
 	bool             is_depth_copy      = false;
 	ImageId          depth_copy_source {};
