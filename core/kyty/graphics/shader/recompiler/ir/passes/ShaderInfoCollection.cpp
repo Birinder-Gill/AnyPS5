@@ -267,8 +267,88 @@ void CollectOutput(const Program& program, ShaderStageInputInfo input_info,
 	}
 }
 
+struct InfoOpcodeMeta {
+	BufferAccess  buffer_access  = BufferAccess::None;
+	AddressAccess address_access = AddressAccess::None;
+	SharedAccess  shared_access  = SharedAccess::None;
+	bool          is_packed_f16  = false;
+	bool          needs_switch   = false;
+};
+
+const auto& GetInfoOpcodeTable() {
+	static const auto table = [] {
+		constexpr size_t OpcodeCount = static_cast<size_t>(ValueOpcode::Count);
+		std::array<InfoOpcodeMeta, OpcodeCount> result {};
+		for (size_t i = 0; i < OpcodeCount; ++i) {
+			const auto op    = static_cast<ValueOpcode>(i);
+			auto&      m     = result[i];
+			m.buffer_access  = BufferAccessOf(op);
+			m.address_access = AddressOpcodeInfoOf(op).access;
+			m.shared_access  = SharedAccessOf(op);
+			m.is_packed_f16  = op == ValueOpcode::PackedFPAdd16x2 || op == ValueOpcode::PackedFPMul16x2 ||
+			                   op == ValueOpcode::PackedFPFma16x2 || op == ValueOpcode::PackedFPMin16x2 ||
+			                   op == ValueOpcode::PackedFPMax16x2;
+			switch (op) {
+				case ValueOpcode::GetAttribute:
+				case ValueOpcode::GetAttributeF16:
+				case ValueOpcode::GetInterpolationParameter:
+				case ValueOpcode::GetBuiltin:
+				case ValueOpcode::SetAttribute:
+				case ValueOpcode::GetUserData:
+				case ValueOpcode::GetDispatchThreadExtent:
+				case ValueOpcode::ReadConst:
+				case ValueOpcode::ReadCallWord:
+				case ValueOpcode::BitwiseXor32:
+				case ValueOpcode::StoreCompletion:
+				case ValueOpcode::DataCacheInvalidate:
+				case ValueOpcode::BvhIntersect:
+				case ValueOpcode::Bvh8Intersect:
+				case ValueOpcode::BvhStack:
+				case ValueOpcode::RayQueryInitialize:
+				case ValueOpcode::LoadDeviceAddressU32:
+				case ValueOpcode::RayQueryInit:
+				case ValueOpcode::RayQueryNext:
+				case ValueOpcode::RayQueryMatch:
+				case ValueOpcode::RayQuerySelectedLeaf:
+				case ValueOpcode::RayQueryResult:
+				case ValueOpcode::RayQueryMark:
+				case ValueOpcode::RayQueryAlpha:
+				case ValueOpcode::RayQueryAlphaDistance:
+				case ValueOpcode::ConditionRef:
+				case ValueOpcode::Ballot:
+				case ValueOpcode::LiveMask:
+				case ValueOpcode::SubgroupUMinU32:
+				case ValueOpcode::SubgroupUMaxU32:
+				case ValueOpcode::SubgroupOrU32:
+				case ValueOpcode::ReadFirstLane:
+				case ValueOpcode::DppMoveU32:
+				case ValueOpcode::ReadLane:
+				case ValueOpcode::DppUpdateU32:
+				case ValueOpcode::WriteLane:
+				case ValueOpcode::LoadRelativeVgpr:
+				case ValueOpcode::StoreRelativeVgpr:
+				case ValueOpcode::SwizzleU32:
+				case ValueOpcode::Permlane16U32:
+				case ValueOpcode::PermuteU32:
+				case ValueOpcode::BpermuteU32:
+				case ValueOpcode::LaneId:
+#if defined(ANYPS5_KYTY)
+				case ValueOpcode::SetTessellationAttribute:
+#endif
+				case ValueOpcode::ImageQueryLod:
+				case ValueOpcode::ImageGatherRaw: m.needs_switch = true; break;
+				default: break;
+			}
+		}
+		return result;
+	}();
+	return table;
+}
+
 struct InputUsage {
 	bool address_writes = false;
+	bool track_buffer_insts = false;
+	bool saw_non_buffer_resource_arg = false;
 	std::array<uint8_t, 32> components {};
 	std::array<bool, 32> per_vertex {};
 	std::array<bool, NumScalarRegs> user_data {};
@@ -276,6 +356,7 @@ struct InputUsage {
 	uint32_t builtin_mask = 0;
 	uint32_t builtin_count = 0;
 	std::vector<bool> not_constant;
+	std::vector<const Inst*> buffer_insts;
 
 	void AddBuiltin(StageInputKind kind) {
 		const auto bit = 1u << static_cast<uint32_t>(kind);
@@ -287,21 +368,37 @@ struct InputUsage {
 };
 
 void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs,
+           const std::array<InfoOpcodeMeta, static_cast<size_t>(ValueOpcode::Count)>& table,
            const Inst& inst) {
 	auto& info = program.info;
 	const auto op = inst.GetOpcode();
-	const auto buffer_access = BufferAccessOf(op);
-	const auto address_access = AddressOpcodeInfoOf(op).access;
-	const auto shared_access = SharedAccessOf(op);
-	info.float64 |= inst.GetType() == Type::F64;
-	info.float16 |= op == ValueOpcode::PackedFPAdd16x2 || op == ValueOpcode::PackedFPMul16x2 ||
-	                op == ValueOpcode::PackedFPFma16x2 || op == ValueOpcode::PackedFPMin16x2 ||
-	                op == ValueOpcode::PackedFPMax16x2 || inst.GetType() == Type::F16;
-	for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
-		info.float16 |= inst.Arg(arg).GetType() == Type::F16;
+	const auto& meta = table[static_cast<size_t>(op)];
+	const auto buffer_access = meta.buffer_access;
+	const auto address_access = meta.address_access;
+	const auto shared_access = meta.shared_access;
+	const auto inst_type = inst.GetType();
+	info.float64 |= inst_type == Type::F64;
+	info.float16 |= meta.is_packed_f16 || inst_type == Type::F16;
+	const bool need_f16 = !info.float16;
+	const bool need_buf_res = inputs.track_buffer_insts && !inputs.saw_non_buffer_resource_arg &&
+	                          buffer_access == BufferAccess::None;
+	if (need_f16 || need_buf_res) {
+		const auto num_args = inst.NumArgs();
+		for (size_t arg = 0; arg < num_args; ++arg) {
+			const auto arg_type = inst.Arg(arg).GetType();
+			if (arg_type == Type::F16) {
+				info.float16 = true;
+				if (!need_buf_res) break;
+			} else if (need_buf_res && arg_type == Type::BufferResource) {
+				inputs.saw_non_buffer_resource_arg = true;
+				if (info.float16) break;
+			}
+		}
 	}
-	info.buffer_int64_atomics |= buffer_access == BufferAccess::Atomic &&
-	                             inst.GetType() == Type::U64;
+	if (inputs.track_buffer_insts && buffer_access != BufferAccess::None) {
+		inputs.buffer_insts.push_back(&inst);
+	}
+	info.buffer_int64_atomics |= buffer_access == BufferAccess::Atomic && inst_type == Type::U64;
 	if (buffer_access != BufferAccess::None || address_access != AddressAccess::None ||
 	    shared_access != SharedAccess::None) {
 		const auto index = inst.Flags<MemoryFlags>().index;
@@ -413,7 +510,10 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			}
 		}
 	}
-	switch (inst.GetOpcode()) {
+	if (!meta.needs_switch) {
+		return;
+	}
+	switch (op) {
 		case ValueOpcode::GetAttribute:
 		case ValueOpcode::GetAttributeF16: {
 			if (!inst.Arg(0).IsImmediate() || inst.Arg(0).GetType() != Type::U32 ||
@@ -699,9 +799,10 @@ static bool IsUnconditionalOrDispatchBound(Value value, uint32_t depth = 0) {
 	       IsUnconditionalOrDispatchBound(inst->Arg(1), depth + 1u);
 }
 
-static void CollectProvenBufferWrites(Program& program, const ShaderComputeInputInfo& input) {
+static void CollectProvenBufferWrites(Program& program, const ShaderComputeInputInfo& input,
+                                      const std::vector<const Inst*>& buffer_insts) {
 	if (program.table_mode || program.dispatcher_fallback || program.info.uses_dma ||
-	    program.has_address_writes || program.blocks.size() != 2) {
+	    program.has_address_writes || program.blocks.size() != 2 || buffer_insts.empty()) {
 		return;
 	}
 	const auto* entry = program.blocks.front();
@@ -712,37 +813,36 @@ static void CollectProvenBufferWrites(Program& program, const ShaderComputeInput
 	}
 
 	std::vector<std::vector<BufferWriteSpan>> writes(program.info.buffers.size());
-	for (const auto* block: program.blocks) {
-		for (const auto& inst: *block) {
-			const auto op = inst.GetOpcode();
-			const auto access = BufferAccessOf(op);
-			if (access != BufferAccess::Write && access != BufferAccess::Atomic) {
-				continue;
-			}
-			const auto& mem = program.memory_info[inst.Flags<MemoryFlags>().index];
-			if (op != ValueOpcode::StoreBufferU32 || mem.kind != ResourceKind::Buffer ||
-			    mem.typed || mem.formatted || mem.data_bits != 32 || mem.resource >= writes.size()) {
-				return;
-			}
-			const auto& buffer = program.info.buffers[mem.resource];
-			if (buffer.indirect_root != BufferResource::NoIndirectBuffer ||
-			    !buffer.indirect_resources.empty() || buffer.indirect_write_table ||
-			    (buffer.packed_stride & ((1u << 14u) | (1u << 20u))) != 0) {
-				return;
-			}
-			const auto index = inst.Arg(1).Resolve();
-			const auto offset = inst.Arg(2).Resolve();
-			const auto scalar = inst.Arg(3).Resolve();
-			const auto exec = inst.Arg(inst.NumArgs() - 1).Resolve();
-			if (!index.IsImmediate() || index.U32() != 0 || !scalar.IsImmediate() ||
-			    !IsUnconditionalOrDispatchBound(exec)) {
-				return;
-			}
-			const auto span = ProveBufferWrite(offset, uint64_t {scalar.U32()} + mem.offset,
-			                                   input.threads_num[0]);
-			if (!span) return;
-			writes[mem.resource].push_back(*span);
+	for (const auto* inst_ptr: buffer_insts) {
+		const auto& inst = *inst_ptr;
+		const auto op = inst.GetOpcode();
+		const auto access = BufferAccessOf(op);
+		if (access != BufferAccess::Write && access != BufferAccess::Atomic) {
+			continue;
 		}
+		const auto& mem = program.memory_info[inst.Flags<MemoryFlags>().index];
+		if (op != ValueOpcode::StoreBufferU32 || mem.kind != ResourceKind::Buffer ||
+		    mem.typed || mem.formatted || mem.data_bits != 32 || mem.resource >= writes.size()) {
+			return;
+		}
+		const auto& buffer = program.info.buffers[mem.resource];
+		if (buffer.indirect_root != BufferResource::NoIndirectBuffer ||
+		    !buffer.indirect_resources.empty() || buffer.indirect_write_table ||
+		    (buffer.packed_stride & ((1u << 14u) | (1u << 20u))) != 0) {
+			return;
+		}
+		const auto index = inst.Arg(1).Resolve();
+		const auto offset = inst.Arg(2).Resolve();
+		const auto scalar = inst.Arg(3).Resolve();
+		const auto exec = inst.Arg(inst.NumArgs() - 1).Resolve();
+		if (!index.IsImmediate() || index.U32() != 0 || !scalar.IsImmediate() ||
+		    !IsUnconditionalOrDispatchBound(exec)) {
+			return;
+		}
+		const auto span = ProveBufferWrite(offset, uint64_t {scalar.U32()} + mem.offset,
+		                                   input.threads_num[0]);
+		if (!span) return;
+		writes[mem.resource].push_back(*span);
 	}
 	for (size_t i = 0; i < writes.size(); ++i) {
 		auto& spans = writes[i];
@@ -836,37 +936,32 @@ static std::optional<BufferReachTerm> BufferReachOf(const Inst& inst, const Memo
 	return term;
 }
 
-static void CollectBufferReach(Program& program, const ShaderComputeInputInfo& input) {
+static void CollectBufferReach(Program& program, const ShaderComputeInputInfo& input,
+                               const std::vector<const Inst*>& buffer_insts,
+                               bool saw_non_buffer_resource_arg) {
 	auto& buffers = program.info.buffers;
 	for (auto& buffer: buffers) buffer.reach.clear();
-	if (program.table_mode || program.dispatcher_fallback || program.has_address_writes) return;
+	if (program.table_mode || program.dispatcher_fallback || program.has_address_writes ||
+	    saw_non_buffer_resource_arg || buffer_insts.empty()) return;
 	std::vector<std::vector<BufferReachTerm>> terms(buffers.size());
 	std::vector<uint8_t>                      unbounded(buffers.size(), 0u);
-	for (const auto* block: program.blocks) {
-		for (const auto& inst: *block) {
-			const auto op = inst.GetOpcode();
-			if (BufferAccessOf(op) == BufferAccess::None) {
-				for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
-					if (inst.Arg(arg).GetType() == Type::BufferResource) return;
-				}
-				continue;
-			}
-			const auto& mem = program.memory_info[inst.Flags<MemoryFlags>().index];
-			if ((mem.kind != ResourceKind::Buffer && mem.kind != ResourceKind::ScalarBuffer) || mem.resource >= buffers.size()) {
-				return;
-			}
-			if (unbounded[mem.resource] != 0u) continue;
-			const auto& buffer = buffers[mem.resource];
-			const bool  plain  = buffer.indirect_root == BufferResource::NoIndirectBuffer && buffer.indirect_resources.empty() &&
-			                   !buffer.indirect_write_table && (buffer.packed_stride & ((1u << 14u) | (1u << 20u))) == 0u;
-			const auto term = plain ? BufferReachOf(inst, mem, input) : std::nullopt;
-			if (!term) {
-				unbounded[mem.resource] = 1u;
-				terms[mem.resource].clear();
-				continue;
-			}
-			terms[mem.resource].push_back(*term);
+	for (const auto* inst_ptr: buffer_insts) {
+		const auto& inst = *inst_ptr;
+		const auto& mem = program.memory_info[inst.Flags<MemoryFlags>().index];
+		if ((mem.kind != ResourceKind::Buffer && mem.kind != ResourceKind::ScalarBuffer) || mem.resource >= buffers.size()) {
+			return;
 		}
+		if (unbounded[mem.resource] != 0u) continue;
+		const auto& buffer = buffers[mem.resource];
+		const bool  plain  = buffer.indirect_root == BufferResource::NoIndirectBuffer && buffer.indirect_resources.empty() &&
+		                   !buffer.indirect_write_table && (buffer.packed_stride & ((1u << 14u) | (1u << 20u))) == 0u;
+		const auto term = plain ? BufferReachOf(inst, mem, input) : std::nullopt;
+		if (!term) {
+			unbounded[mem.resource] = 1u;
+			terms[mem.resource].clear();
+			continue;
+		}
+		terms[mem.resource].push_back(*term);
 	}
 	const auto shape = [](BufferReachTerm term) {
 		term.bytes.constant = 0u;
@@ -920,18 +1015,22 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	    info.buffer_u8 = info.buffer_u16 = info.shared_int64_atomics = info.coherent_buffers = info.float64 =
 	    info.float16 = false;
 	InputUsage inputs;
+	inputs.track_buffer_insts = program.stage == ShaderType::Compute && !program.table_mode &&
+	                            !program.dispatcher_fallback && !program.has_address_writes;
 	inputs.not_constant.assign(info.buffers.size(), false);
+	const auto& table = GetInfoOpcodeTable();
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
-			Visit(program, input_info, inputs, inst);
+			Visit(program, input_info, inputs, table, inst);
 		}
 	}
 	if (program.stage != ShaderType::Compute && program.has_address_writes) {
 		program.has_address_writes = inputs.address_writes;
 	}
 	if (program.stage == ShaderType::Compute) {
-		CollectProvenBufferWrites(program, *input_info.compute);
-		CollectBufferReach(program, *input_info.compute);
+		CollectProvenBufferWrites(program, *input_info.compute, inputs.buffer_insts);
+		CollectBufferReach(program, *input_info.compute, inputs.buffer_insts,
+		                   inputs.saw_non_buffer_resource_arg);
 	}
 	for (uint32_t index = 0; index < inputs.user_data.size(); index++) {
 		if (inputs.user_data[index]) info.user_data_registers.push_back(index);
