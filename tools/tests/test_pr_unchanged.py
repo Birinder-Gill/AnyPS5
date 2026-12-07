@@ -23,8 +23,8 @@ def node(number=7, base=MAIN, same=True, labels=(), merge=True):
     return data
 
 
-def page(nodes, more=False, cursor=None):
-    return {"data": {"repository": {"defaultBranchRef": {"target": {"oid": MAIN, "tree": {"oid": "t9"}}},
+def page(nodes, more=False, cursor=None, head=MAIN):
+    return {"data": {"repository": {"ref": {"target": {"oid": head, "tree": {"oid": "t9"}}},
                                     "pullRequests": {"pageInfo": {"hasNextPage": more, "endCursor": cursor}, "nodes": nodes}}}}
 
 
@@ -246,7 +246,9 @@ class MainTests(unittest.TestCase):
 
     def test_base_flag_queries_and_comments_against_anykyty(self):
         seen = []
-        api = Api([node()])
+        anykyty_head = "k" * 40
+        api = Api([node(base=anykyty_head)])
+        api.pages = [page([node(base=anykyty_head)], head=anykyty_head)]
 
         def capture(*args):
             if args[:2] == ("api", "graphql") and "pullRequests" in args[3]:
@@ -255,6 +257,8 @@ class MainTests(unittest.TestCase):
 
         code, _, _ = self.run_main(capture, ["--base", "AnyKyty"])
         self.assertEqual(code, 0)
+        self.assertIn("ref(qualifiedName: $baseRef)", seen[0][3])
+        self.assertIn("baseRef=refs/heads/AnyKyty", seen[0])
         self.assertIn("baseRefName: $base", seen[0][3])
         self.assertIn("base=AnyKyty", seen[0])
         self.assertIn("not change `AnyKyty`", api.calls[1][-1])

@@ -15,9 +15,9 @@ MAX_FILES = 100
 WRITE_PAUSE = 1.0
 
 QUERY = """
-query($owner: String!, $name: String!, $base: String!, $after: String, $size: Int!) {
+query($owner: String!, $name: String!, $base: String!, $baseRef: String!, $after: String, $size: Int!) {
   repository(owner: $owner, name: $name) {
-    defaultBranchRef { target { ... on Commit { oid tree { oid } } } }
+    ref(qualifiedName: $baseRef) { target { ... on Commit { oid tree { oid } } } }
     pullRequests(states: OPEN, baseRefName: $base, first: $size, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
@@ -82,11 +82,14 @@ def fetch(repo, base="main"):
     prs, after, main = [], None, None
     seen = set()
     while True:
-        variables = {"owner": owner, "name": name, "base": base, "size": PAGE_SIZE}
+        variables = {"owner": owner, "name": name, "base": base, "baseRef": f"refs/heads/{base}", "size": PAGE_SIZE}
         if after:
             variables["after"] = after
         data = graphql(QUERY, **variables)["repository"]
-        main = main or data["defaultBranchRef"]["target"]["oid"]
+        ref = data.get("ref")
+        if not isinstance(ref, dict) or not isinstance(ref.get("target"), dict) or not ref["target"].get("oid"):
+            raise ValueError(f"base branch {base} not found")
+        main = main or ref["target"]["oid"]
         connection = data["pullRequests"]
         prs += [candidate(node) for node in listed(connection)]
         if not connection["pageInfo"]["hasNextPage"]:
