@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "prx/libc/include/ApplicationHeap.hpp"
@@ -20,10 +22,6 @@ static constexpr bool PS4_LIBRARY = true;
 static constexpr bool PS4_LIBRARY = false;
 #endif
 
-
-static void ReadPcm(const Ngs2Voice& voice, const std::uint8_t* frame, float* out) {
-    Ngs2ReadPcmFrame(voice.waveformType, voice.channels, frame, out);
-}
 
 void Ngs2BindSamplerBlock(Ngs2Voice& voice, bool restartDecoder) {
     if (voice.blocks.empty()) return;
@@ -102,15 +100,26 @@ std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t st
             continue;
         }
         if (block.data != nullptr && block.info.data_size - block.dataCursor < frameBytes) throw std::runtime_error("NGS2: a partial PCM frame is not implemented");
-        float frame[NGS2_MAX_CHANNELS];
-        ReadPcm(voice, block.data == nullptr ? nullptr : block.data + block.dataCursor, frame);
-        for (std::uint32_t channel = 0; channel < voice.channels; ++channel) dest[static_cast<std::size_t>(channel) * stride + written] = frame[channel];
-        ++written;
-        const auto consumed = block.info.num_skip_samples + block.info.num_samples - voice.pcmRemaining;
-        --voice.pcmRemaining;
-        if (consumed >= block.info.num_skip_samples) ++voice.decodedSamples;
-        voice.decodedBytes += frameBytes;
-        block.dataCursor += frameBytes;
+        std::uint32_t batch = std::min(count - written, voice.pcmRemaining);
+        if (block.data != nullptr) {
+            const auto availableFrames = (block.info.data_size - block.dataCursor) / frameBytes;
+            if (availableFrames < batch) batch = static_cast<std::uint32_t>(availableFrames);
+        }
+        Ngs2ReadPcmFrames(voice.waveformType, voice.channels,
+                          block.data == nullptr ? nullptr : block.data + block.dataCursor,
+                          dest + written, stride, batch);
+        const auto totalBlockSamples = static_cast<std::uint64_t>(block.info.num_skip_samples) + block.info.num_samples;
+        const auto startConsumed = totalBlockSamples - voice.pcmRemaining;
+        const auto endConsumed = startConsumed + batch;
+        if (endConsumed > block.info.num_skip_samples) {
+            const auto postSkipStart = std::max<std::uint64_t>(startConsumed, block.info.num_skip_samples);
+            voice.decodedSamples += endConsumed - postSkipStart;
+        }
+        written += batch;
+        voice.pcmRemaining -= batch;
+        const auto consumedBytes = static_cast<std::size_t>(batch) * frameBytes;
+        voice.decodedBytes += consumedBytes;
+        block.dataCursor += consumedBytes;
         if (voice.pcmRemaining != 0 && (written == count || block.dataCursor == block.info.data_size)) {
             voice.waveformData = block.data == nullptr ? nullptr : block.data + block.dataCursor;
         }
@@ -153,7 +162,40 @@ static void RenderSampler(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t s
     }
 }
 
-static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain, std::uint32_t systemRate);
+struct Ngs2IncomingEdge {
+    std::uint32_t sourceIndex;
+    std::uint32_t portIndex;
+};
+
+struct Ngs2RenderJob {
+    Ngs2Voice* voice;
+    const Ngs2RenderScratch* scratch;
+    std::uint32_t grain;
+    std::uint32_t sampleRate;
+    std::exception_ptr error;
+};
+
+struct Ngs2RenderScratch {
+    std::vector<Ngs2Voice*> voices;
+    std::vector<std::uint32_t> incomingOffsets;
+    std::vector<std::uint32_t> incomingCursor;
+    std::vector<Ngs2IncomingEdge> incomingEdges;
+    std::vector<std::size_t> outputBytes;
+    std::vector<std::vector<float>> mixes;
+    std::vector<std::uint8_t> mixUsed;
+    std::vector<float> mapped;
+    std::vector<std::pair<Ngs2Voice*, Ngs2QueuedCallback>> events;
+    std::vector<std::uint32_t> depth;
+    std::vector<std::uint8_t> visiting;
+    std::vector<std::size_t> order;
+    std::vector<Ngs2RenderJob> jobs;
+};
+
+void Ngs2RenderScratchDeleter::operator()(Ngs2RenderScratch* scratch) const {
+    delete scratch;
+}
+
+static void RenderVoice(Ngs2Voice& voice, const Ngs2RenderScratch& scratch, std::uint32_t grain, std::uint32_t systemRate);
 
 struct Ngs2DefaultRow {
     float mono;
@@ -307,81 +349,115 @@ static std::uint32_t PortOutputs(const Ngs2Voice& voice, const Ngs2Voice& source
     return static_cast<std::uint32_t>(matrix == nullptr ? channels : std::min<std::size_t>(channels, matrix->size() / source.channels));
 }
 
-static std::vector<float> PortGains(const Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t& outputs) {
+static void FillPortGains(const Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t outputs, float* gains) {
     const auto* matrix = port.matrix < 0 || source.matrices[port.matrix].empty() ? nullptr : &source.matrices[port.matrix];
     const auto channels = voice.InputChannels();
-    outputs = PortOutputs(voice, source, port);
-    std::vector<float> gains(static_cast<std::size_t>(outputs) * source.channels);
     for (std::uint32_t dst = 0; dst < outputs; dst++) {
         for (std::uint32_t src = 0; src < source.channels; src++) {
             const float level = matrix == nullptr ? Ngs2DefaultLevel(source.channels, src, channels, dst) : (*matrix)[dst * source.channels + src];
             gains[dst * source.channels + src] = level * port.volume;
         }
     }
-    return gains;
 }
 
-static void MixPort(Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t sourceBuffer, const std::vector<float>& gains, std::uint32_t grain) {
+static void MixPort(Ngs2Voice& voice, const Ngs2Voice& source, const Ngs2Port& port, std::uint32_t sourceBuffer,
+                    const float* gains, std::uint32_t outputs, std::uint32_t grain) {
     const auto& sourceSamples = source.Samples(sourceBuffer);
     auto& destSamples = voice.Samples(port.destInput);
     if (sourceSamples.size() != static_cast<std::size_t>(grain) * source.channels ||
         destSamples.size() != static_cast<std::size_t>(grain) * voice.InputChannels()) {
         throw std::runtime_error("NGS2: channel layout changes during input rendering are not implemented");
     }
-    for (std::size_t entry = 0; entry < gains.size(); entry++) {
-        float* out = destSamples.data() + entry / source.channels * grain;
-        const float* in = sourceSamples.data() + entry % source.channels * grain;
-        const float now = gains[entry];
-        const float before = port.mixed ? port.mixedGains[entry] : now;
-        if (before == now && now == 0.0f) continue;
-        if (before == now) {
-            for (std::uint32_t i = 0; i < grain; i++) out[i] = std::fma(in[i], now, out[i]);
-            continue;
-        }
-        const float step = (now - before) / static_cast<float>(grain);
-        float lanes[8];
-        for (int lane = 0; lane < 8; lane++) lanes[lane] = before + static_cast<float>(lane) * step;
-        for (std::uint32_t i = 0; i < grain; i++) {
-            out[i] = std::fma(in[i], lanes[i % 8], out[i]);
-            lanes[i % 8] += 8.0f * step;
+    for (std::uint32_t dst = 0; dst < outputs; ++dst) {
+        float* __restrict__ out = destSamples.data() + static_cast<std::size_t>(dst) * grain;
+        for (std::uint32_t src = 0; src < source.channels; ++src) {
+            const std::size_t entry = static_cast<std::size_t>(dst) * source.channels + src;
+            const float now = gains[entry];
+            const float before = port.mixed ? port.mixedGains[entry] : now;
+            if (before == now && now == 0.0f) continue;
+            const float* __restrict__ in = sourceSamples.data() + static_cast<std::size_t>(src) * grain;
+            if (before == now) {
+                for (std::uint32_t i = 0; i < grain; ++i) out[i] = std::fma(in[i], now, out[i]);
+                continue;
+            }
+            const float step = (now - before) / static_cast<float>(grain);
+            const float step8 = 8.0f * step;
+            float l0 = before + 0.0f * step;
+            float l1 = before + 1.0f * step;
+            float l2 = before + 2.0f * step;
+            float l3 = before + 3.0f * step;
+            float l4 = before + 4.0f * step;
+            float l5 = before + 5.0f * step;
+            float l6 = before + 6.0f * step;
+            float l7 = before + 7.0f * step;
+            std::uint32_t i = 0;
+            for (; i + 8 <= grain; i += 8) {
+                out[i + 0] = std::fma(in[i + 0], l0, out[i + 0]); l0 += step8;
+                out[i + 1] = std::fma(in[i + 1], l1, out[i + 1]); l1 += step8;
+                out[i + 2] = std::fma(in[i + 2], l2, out[i + 2]); l2 += step8;
+                out[i + 3] = std::fma(in[i + 3], l3, out[i + 3]); l3 += step8;
+                out[i + 4] = std::fma(in[i + 4], l4, out[i + 4]); l4 += step8;
+                out[i + 5] = std::fma(in[i + 5], l5, out[i + 5]); l5 += step8;
+                out[i + 6] = std::fma(in[i + 6], l6, out[i + 6]); l6 += step8;
+                out[i + 7] = std::fma(in[i + 7], l7, out[i + 7]); l7 += step8;
+            }
+            float lanes[8]{l0, l1, l2, l3, l4, l5, l6, l7};
+            for (; i < grain; ++i) {
+                out[i] = std::fma(in[i], lanes[i & 7u], out[i]);
+                lanes[i & 7u] += step8;
+            }
         }
     }
 }
 
-static void MixInputs(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain, std::uint32_t systemRate) {
-    for (auto* source : voices) {
-        for (std::size_t p = 0; p < source->ports.size(); p++) {
-            auto& port = source->ports[p];
-            if (port.dest != &voice) continue;
-            if (!PortMixesAudio(port)) {
-                if (source->channels != 0) {
-                    port.mixedOutputs = PortOutputs(voice, *source, port);
-                    port.mixedSources = source->channels;
-                    port.mixedGains.assign(static_cast<std::size_t>(port.mixedOutputs) * source->channels, 0.0f);
-                    port.mixed = true;
-                }
-                continue;
+static void MixInputs(Ngs2Voice& voice, const Ngs2RenderScratch& scratch, std::uint32_t grain, std::uint32_t systemRate) {
+    const auto edgeBegin = scratch.incomingOffsets[voice.renderIndex];
+    const auto edgeEnd = scratch.incomingOffsets[voice.renderIndex + 1];
+    for (std::uint32_t e = edgeBegin; e < edgeEnd; ++e) {
+        const auto edge = scratch.incomingEdges[e];
+        auto* source = scratch.voices[edge.sourceIndex];
+        const std::size_t p = edge.portIndex;
+        auto& port = source->ports[p];
+        if (port.dest != &voice) continue;
+        if (!PortMixesAudio(port)) {
+            if (source->channels != 0) {
+                port.mixedOutputs = PortOutputs(voice, *source, port);
+                port.mixedSources = source->channels;
+                const std::size_t gainCount = static_cast<std::size_t>(port.mixedOutputs) * source->channels;
+                port.mixedGains.resize(gainCount);
+                std::fill_n(port.mixedGains.data(), gainCount, 0.0f);
+                port.mixed = true;
             }
-            const auto destInput = port.destInput;
-            RenderVoice(*source, voices, grain, systemRate);
-            if (port.dest != &voice || port.destInput != destInput) {
-                throw std::runtime_error("NGS2: patch changes during source rendering are not implemented");
-            }
-            if (source->channels == 0) continue;
-            std::uint32_t outputs = 0;
-            auto gains = PortGains(voice, *source, port, outputs);
-            if (port.mixed && (port.mixedOutputs != outputs || port.mixedSources != source->channels)) port.mixed = false;
-            const bool unmixedInput = destInput != 0 && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER;
-            if (source->hasSamples && !source->KilledForRender() && !unmixedInput) {
-                const auto sourceBuffer = source->rack->customPortBuffers.empty() ? 0u : source->rack->customPortBuffers[p];
-                MixPort(voice, *source, port, sourceBuffer, gains, grain);
-                voice.hasSamples = true;
-            }
-            port.mixedGains = std::move(gains);
-            port.mixedOutputs = outputs;
-            port.mixedSources = source->channels;
-            port.mixed = true;
+            continue;
         }
+        const auto destInput = port.destInput;
+        RenderVoice(*source, scratch, grain, systemRate);
+        if (port.dest != &voice || port.destInput != destInput) {
+            throw std::runtime_error("NGS2: patch changes during source rendering are not implemented");
+        }
+        if (source->channels == 0) continue;
+        const std::uint32_t outputs = PortOutputs(voice, *source, port);
+        const std::size_t gainCount = static_cast<std::size_t>(outputs) * source->channels;
+        float stackGains[NGS2_MAX_CHANNELS * NGS2_MAX_CHANNELS];
+        std::vector<float> heapGains;
+        float* gains = stackGains;
+        if (gainCount > std::size(stackGains)) {
+            heapGains.resize(gainCount);
+            gains = heapGains.data();
+        }
+        FillPortGains(voice, *source, port, outputs, gains);
+        if (port.mixed && (port.mixedOutputs != outputs || port.mixedSources != source->channels)) port.mixed = false;
+        const bool unmixedInput = destInput != 0 && voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER;
+        if (source->hasSamples && !source->KilledForRender() && !unmixedInput) {
+            const auto sourceBuffer = source->rack->customPortBuffers.empty() ? 0u : source->rack->customPortBuffers[p];
+            MixPort(voice, *source, port, sourceBuffer, gains, outputs, grain);
+            voice.hasSamples = true;
+        }
+        port.mixedGains.resize(gainCount);
+        if (gainCount != 0) std::memcpy(port.mixedGains.data(), gains, gainCount * sizeof(float));
+        port.mixedOutputs = outputs;
+        port.mixedSources = source->channels;
+        port.mixed = true;
     }
 }
 
@@ -499,7 +575,7 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
     voice.peakHeight = height;
 }
 
-static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain, std::uint32_t systemRate) {
+static void RenderVoice(Ngs2Voice& voice, const Ngs2RenderScratch& scratch, std::uint32_t grain, std::uint32_t systemRate) {
     if (voice.rendered) return;
     if (voice.rendering) throw std::invalid_argument("NGS2: the voice patches form a cycle");
     voice.rendering = true;
@@ -520,7 +596,7 @@ static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices,
             if (frozenSampler) RunFiltersOverSilence(voice, grain);
             else if (voice.outputTransition != Ngs2VoiceTransition::Kill) RenderSampler(voice, grain, systemRate);
         } else {
-            MixInputs(voice, voices, grain, systemRate);
+            MixInputs(voice, scratch, grain, systemRate);
             if (voice.masteringLfe.enabled) Ngs2ApplyMasteringLfe(voice, grain, systemRate);
             if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER ||
                 (!PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_MASTERING)) {
@@ -537,14 +613,6 @@ static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices,
     voice.rendered = true;
 }
 
-struct Ngs2RenderJob {
-    Ngs2Voice* voice;
-    const std::vector<Ngs2Voice*>* voices;
-    std::uint32_t grain;
-    std::uint32_t sampleRate;
-    std::exception_ptr error;
-};
-
 static void APS5_VABI RunRenderJob(void* context, std::uint32_t index) {
     auto& job = static_cast<Ngs2RenderJob*>(context)[index];
     const bool previous = Ngs2SetJobWorker(true);
@@ -552,7 +620,7 @@ static void APS5_VABI RunRenderJob(void* context, std::uint32_t index) {
         bool previous;
         ~WorkerScope() { Ngs2SetJobWorker(previous); }
     } workerScope{previous};
-    try { RenderVoice(*job.voice, *job.voices, job.grain, job.sampleRate); }
+    try { RenderVoice(*job.voice, *job.scratch, job.grain, job.sampleRate); }
     catch (...) {
         job.error = std::current_exception();
         std::fill(job.voice->samples.begin(), job.voice->samples.end(), 0.0f);
@@ -566,43 +634,56 @@ static bool ScheduledVoice(const Ngs2Voice& voice) {
         ((voice.IsSampler() || voice.IsMixer() || Ngs2HasPitchShift(voice)) && (voice.state == Ngs2PlayState::Paused || voice.outputTransition == Ngs2VoiceTransition::Stop || voice.outputTransition == Ngs2VoiceTransition::Kill)));
 }
 
-static void RenderScheduled(Ngs2System& system, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain) {
+static void RenderScheduled(Ngs2System& system, Ngs2RenderScratch& scratch, std::uint32_t grain) {
     auto& manager = system.jobManagers[0];
     const auto& option = manager.option;
     if (option.submit_handler == nullptr || option.flush_handler == nullptr || option.join_handler == nullptr) {
         throw std::invalid_argument("NGS2: an active render job manager requires submit, flush and join handlers");
     }
-    std::vector<std::uint32_t> depth(voices.size());
-    std::vector<std::uint8_t> visiting(voices.size());
+    const auto& voices = scratch.voices;
+    scratch.depth.assign(voices.size(), 0);
+    scratch.visiting.assign(voices.size(), 0);
+    scratch.order.clear();
+    scratch.order.reserve(voices.size());
+    auto& depth = scratch.depth;
+    auto& visiting = scratch.visiting;
+    auto& order = scratch.order;
     const auto rank = [&](auto&& self, std::size_t i) -> std::uint32_t {
         if (depth[i] != 0) return depth[i];
         if (visiting[i] != 0) throw std::invalid_argument("NGS2: the voice patches form a cycle");
         visiting[i] = 1;
         std::uint32_t value = 1;
         if (!voices[i]->IsSampler()) {
-            for (std::size_t j = 0; j < voices.size(); ++j) {
+            const auto edgeBegin = scratch.incomingOffsets[i];
+            const auto edgeEnd = scratch.incomingOffsets[i + 1];
+            for (std::uint32_t e = edgeBegin; e < edgeEnd; ++e) {
+                const auto edge = scratch.incomingEdges[e];
+                const auto j = edge.sourceIndex;
                 if (!ScheduledVoice(*voices[j])) continue;
-                for (const auto& port : voices[j]->ports) {
-                    if (port.dest == voices[i] && PortMixesAudio(port)) value = std::max(value, self(self, j) + 1);
+                if (PortMixesAudio(voices[j]->ports[edge.portIndex])) {
+                    value = std::max(value, self(self, j) + 1);
                 }
             }
         }
         visiting[i] = 0;
         return depth[i] = value;
     };
-    std::vector<std::size_t> order;
     for (std::size_t i = 0; i < voices.size(); ++i) {
         if (ScheduledVoice(*voices[i])) { rank(rank, i); order.push_back(i); }
-        else RenderVoice(*voices[i], voices, grain, system.option.sample_rate);
+        else RenderVoice(*voices[i], scratch, grain, system.option.sample_rate);
     }
-    const auto rackIndex = [&](const Ngs2Voice* voice) { return std::find(system.racks.begin(), system.racks.end(), voice->rack) - system.racks.begin(); };
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         if (depth[a] != depth[b]) return depth[a] < depth[b];
-        return rackIndex(voices[a]) > rackIndex(voices[b]);
+        return voices[a]->rackIndex > voices[b]->rackIndex;
     });
-    std::vector<Ngs2RenderJob> jobs;
+    auto& jobs = scratch.jobs;
+    jobs.clear();
+    struct JobsReset {
+        std::vector<Ngs2RenderJob>& jobs;
+        ~JobsReset() { jobs.clear(); }
+    } jobsReset{jobs};
     jobs.reserve(order.size());
-    for (auto i : order) jobs.push_back({voices[i], &voices, grain, system.option.sample_rate, {}});
+    for (auto i : order) jobs.push_back({voices[i], &scratch, grain, system.option.sample_rate, {}});
     system.jobsExecuting = true;
     struct JobScope {
         Ngs2System& system;
@@ -661,7 +742,7 @@ static float MasteringOutputLevel(std::uint32_t channels, std::uint32_t channel,
     return Ngs2DefaultLevel(channels, channel, outputChannels, dest);
 }
 
-static std::vector<float>& OutputMix(std::vector<std::vector<float>>& mixes, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo,
+static std::vector<float>& OutputMix(Ngs2RenderScratch& scratch, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo,
                                      const Ngs2Voice& voice, std::uint32_t grain) {
     if (voice.outputId >= numBufferInfo) throw std::invalid_argument("NGS2: mastering output " + std::to_string(voice.outputId) + " has no render buffer");
     const auto& output = bufferInfo[voice.outputId];
@@ -670,8 +751,13 @@ static std::vector<float>& OutputMix(std::vector<std::vector<float>>& mixes, con
     if (output.buffer == nullptr || output.buffer_size < static_cast<std::size_t>(grain) * output.num_channels * sampleBytes) {
         throw std::invalid_argument("NGS2: render buffer " + std::to_string(voice.outputId) + " is missing or too small");
     }
-    auto& mix = mixes[voice.outputId];
-    if (mix.empty()) mix.resize(static_cast<std::size_t>(grain) * output.num_channels);
+    auto& mix = scratch.mixes[voice.outputId];
+    const auto needed = static_cast<std::size_t>(grain) * output.num_channels;
+    if (!scratch.mixUsed[voice.outputId]) {
+        mix.resize(needed);
+        std::fill_n(mix.data(), needed, 0.0f);
+        scratch.mixUsed[voice.outputId] = 1;
+    }
     return mix;
 }
 
@@ -681,25 +767,29 @@ static void WriteOutput(const Ngs2RenderBufferInfo& output, const std::vector<fl
         return;
     }
     auto* pcm = static_cast<std::int16_t*>(output.buffer);
-    for (std::size_t i = 0; i < mix.size(); i++) {
-        const float scaled = mix[i] * 32767.0f;
+    const float* src = mix.data();
+    const std::size_t total = mix.size();
+    for (std::size_t i = 0; i < total; i++) {
+        const float scaled = src[i] * 32767.0f;
         pcm[i] = std::isnan(scaled) ? 0 : static_cast<std::int16_t>(std::clamp(scaled, -32767.0f, 32767.0f));
     }
 }
 
-static std::vector<std::size_t> OutputBytes(const Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
+static void FillOutputBytes(const Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo, std::vector<std::size_t>& outputBytes) {
     const auto grain = system.option.num_grain_samples;
-    std::vector<std::size_t> outputBytes(numBufferInfo);
+    outputBytes.resize(numBufferInfo);
     for (std::uint32_t i = 0; i < numBufferInfo; i++) {
         const auto& output = bufferInfo[i];
-        if (output.buffer == nullptr) continue;
+        if (output.buffer == nullptr) {
+            outputBytes[i] = 0;
+            continue;
+        }
         if (output.num_channels == 0 || output.num_channels > NGS2_MAX_CHANNELS) {
             throw std::invalid_argument("NGS2: render channel count is invalid");
         }
         outputBytes[i] = static_cast<std::size_t>(grain) * output.num_channels * SampleBytes(output.waveform_type);
         if (output.buffer_size < outputBytes[i]) throw std::invalid_argument("NGS2: render buffer " + std::to_string(i) + " is too small");
     }
-    return outputBytes;
 }
 
 void Ngs2RenderRefused(const Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
@@ -713,23 +803,78 @@ void Ngs2RenderRefused(const Ngs2System& system, const Ngs2RenderBufferInfo* buf
 }
 
 void Ngs2RenderSilence(const Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
-    const auto outputBytes = OutputBytes(system, bufferInfo, numBufferInfo);
+    const auto grain = system.option.num_grain_samples;
     for (std::uint32_t i = 0; i < numBufferInfo; i++) {
-        if (outputBytes[i] != 0) std::memset(bufferInfo[i].buffer, 0, outputBytes[i]);
+        const auto& output = bufferInfo[i];
+        if (output.buffer == nullptr) continue;
+        if (output.num_channels == 0 || output.num_channels > NGS2_MAX_CHANNELS) {
+            throw std::invalid_argument("NGS2: render channel count is invalid");
+        }
+        const std::size_t bytes = static_cast<std::size_t>(grain) * output.num_channels * SampleBytes(output.waveform_type);
+        if (output.buffer_size < bytes) throw std::invalid_argument("NGS2: render buffer " + std::to_string(i) + " is too small");
+    }
+    for (std::uint32_t i = 0; i < numBufferInfo; i++) {
+        const auto& output = bufferInfo[i];
+        if (output.buffer == nullptr) continue;
+        const std::size_t bytes = static_cast<std::size_t>(grain) * output.num_channels * SampleBytes(output.waveform_type);
+        if (bytes != 0) std::memset(output.buffer, 0, bytes);
     }
 }
 
 void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo, std::uint32_t numBufferInfo) {
     const auto grain = system.option.num_grain_samples;
-    const auto outputBytes = OutputBytes(system, bufferInfo, numBufferInfo);
-    std::vector<Ngs2Voice*> voices;
-    for (auto* rack : system.racks) {
+    std::unique_ptr<Ngs2RenderScratch> localScratch;
+    Ngs2RenderScratch* scratchPtr = nullptr;
+    if (system.renderDepth <= 1) {
+        if (!system.renderScratch) system.renderScratch.reset(new Ngs2RenderScratch{});
+        scratchPtr = system.renderScratch.get();
+    } else {
+        localScratch = std::make_unique<Ngs2RenderScratch>();
+        scratchPtr = localScratch.get();
+    }
+    auto& scratch = *scratchPtr;
+    FillOutputBytes(system, bufferInfo, numBufferInfo, scratch.outputBytes);
+    const auto& outputBytes = scratch.outputBytes;
+    auto& voices = scratch.voices;
+    voices.clear();
+    for (std::uint32_t r = 0; r < system.racks.size(); ++r) {
+        auto* rack = system.racks[r];
         for (auto& voice : rack->voices) {
             voice.ApplyPendingControls();
             voice.decodePendingAtGrain = Ngs2DecodePending(voice);
             voice.rendered = false;
+            voice.rackIndex = r;
+            voice.renderIndex = static_cast<std::uint32_t>(voices.size());
             Ngs2PublishSamplerState(voice);
             voices.push_back(&voice);
+        }
+    }
+    const auto voiceCount = voices.size();
+    auto& offsets = scratch.incomingOffsets;
+    auto& cursor = scratch.incomingCursor;
+    auto& edges = scratch.incomingEdges;
+    offsets.assign(voiceCount + 1, 0);
+    for (std::uint32_t s = 0; s < voiceCount; ++s) {
+        const auto* source = voices[s];
+        for (const auto& port : source->ports) {
+            if (port.dest != nullptr && port.dest->rack->system == &system) {
+                ++offsets[port.dest->renderIndex + 1];
+            }
+        }
+    }
+    for (std::size_t i = 1; i <= voiceCount; ++i) {
+        offsets[i] += offsets[i - 1];
+    }
+    cursor.resize(voiceCount);
+    if (voiceCount != 0) std::memcpy(cursor.data(), offsets.data(), voiceCount * sizeof(std::uint32_t));
+    edges.resize(offsets[voiceCount]);
+    for (std::uint32_t s = 0; s < voiceCount; ++s) {
+        const auto* source = voices[s];
+        for (std::uint32_t p = 0; p < source->ports.size(); ++p) {
+            const auto* dest = source->ports[p].dest;
+            if (dest != nullptr && dest->rack->system == &system) {
+                edges[cursor[dest->renderIndex]++] = {s, p};
+            }
         }
     }
     {
@@ -739,21 +884,25 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             explicit ProcessingScope(Ngs2System& value) : system(value), previous(value.processingVoices) { system.processingVoices = true; }
             ~ProcessingScope() { system.processingVoices = previous; }
         } processing(system);
-        if (system.jobManagers[0].handle != 0) RenderScheduled(system, voices, grain);
-        std::vector<std::vector<float>> mixes(numBufferInfo);
+        if (system.jobManagers[0].handle != 0) RenderScheduled(system, scratch, grain);
+        if (scratch.mixes.size() < numBufferInfo) scratch.mixes.resize(numBufferInfo);
+        scratch.mixUsed.assign(numBufferInfo, 0);
         for (auto* voice : voices) {
-            RenderVoice(*voice, voices, grain, system.option.sample_rate);
+            RenderVoice(*voice, scratch, grain, system.option.sample_rate);
             if ((voice->rack->rackId != SCE_NGS2_RACK_ID_MASTERING && voice->rack->rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING) || !voice->hasSamples || voice->KilledForRender()) continue;
-            auto& mix = OutputMix(mixes, bufferInfo, numBufferInfo, *voice, grain);
+            auto& mix = OutputMix(scratch, bufferInfo, numBufferInfo, *voice, grain);
             const std::uint32_t outputChannels = bufferInfo[voice->outputId].num_channels;
             if (!PS4_LIBRARY && voice->rack->rackId == SCE_NGS2_RACK_ID_MASTERING) {
-                std::vector<float> mapped(grain);
+                auto& mapped = scratch.mapped;
+                mapped.resize(grain);
                 for (std::uint32_t dest = 0; dest < outputChannels; dest++) {
-                    std::fill(mapped.begin(), mapped.end(), 0.0f);
+                    std::fill_n(mapped.data(), grain, 0.0f);
                     for (std::uint32_t channel = 0; channel < voice->channels; channel++) {
                         const float map = MasteringOutputLevel(voice->channels, channel, outputChannels, dest, false);
                         if (map == 0.0f) continue;
-                        for (std::uint32_t i = 0; i < grain; i++) mapped[i] += voice->samples[channel * grain + i] * map;
+                        const float* __restrict__ srcSamples = voice->samples.data() + static_cast<std::size_t>(channel) * grain;
+                        float* __restrict__ dstMapped = mapped.data();
+                        for (std::uint32_t i = 0; i < grain; i++) dstMapped[i] += srcSamples[i] * map;
                     }
                     const bool lfe = dest == 3 && voice->channels >= 4 && outputChannels >= 4;
                     const float level = lfe ? voice->lfeLevel : voice->fbwLevel;
@@ -772,10 +921,11 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             }
         }
         for (std::uint32_t i = 0; i < numBufferInfo; i++) {
-            if (!mixes[i].empty()) WriteOutput(bufferInfo[i], mixes[i]);
+            if (scratch.mixUsed[i]) WriteOutput(bufferInfo[i], scratch.mixes[i]);
             else if (outputBytes[i] != 0) std::memset(bufferInfo[i].buffer, 0, outputBytes[i]);
         }
     }
+    auto& events = scratch.events;
     for (auto* rack : system.racks) {
         for (auto& value : rack->voices) {
             auto* voice = &value;
@@ -786,7 +936,7 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             if (voice->state == Ngs2PlayState::Playing && voice->IsSampler() && voice->samplerStarved && voice->acceptsBlocks) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_EMPTY;
             Ngs2PublishSamplerState(*voice);
         }
-        std::vector<std::pair<Ngs2Voice*, Ngs2QueuedCallback>> events;
+        events.clear();
         for (auto& voice : rack->voices) {
             voice.dispatchBlockCallbacks.swap(voice.pendingBlockCallbacks);
             for (const auto& event : voice.dispatchBlockCallbacks) events.emplace_back(&voice, event);
