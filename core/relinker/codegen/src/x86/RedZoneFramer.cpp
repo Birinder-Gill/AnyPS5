@@ -802,14 +802,18 @@ void frameSegment(
         code.assign(seg + static_cast<std::ptrdiff_t>(start), seg + static_cast<std::ptrdiff_t>(codeEnd));
         code.resize(code.size() + 15, 0xcc);
         bool invalid = false;
+        bool collecting = true;
         for (std::size_t offset = 0; offset < code.size();) {
             const auto address = start + offset;
-            if (address >= limit) break;
-            if (code[offset] == 0xcc) break;
             const auto* cursor = code.data() + offset;
             const auto available = code.size() - offset;
+            collecting = collecting && address < limit && code[offset] != 0xcc;
             DecodedInstructionInfo info{};
             try {
+                if (!collecting) {
+                    offset += decoder.Decode(cursor, available);
+                    continue;
+                }
                 info = decoder.DecodeInstruction(cursor, available);
             } catch (const CodegenException& e) {
                 if (std::all_of(cursor, cursor + available, [](const std::uint8_t b) { return b == 0; })) break;
@@ -822,16 +826,21 @@ void frameSegment(
                                         info.FlowKind == ControlFlowKind::Return ||
                                         info.FlowKind == ControlFlowKind::Trap;
                 if (!terminator || segmentAccess(info) || address + info.Length > nextLimit) {
-                    skip("instruction crosses the range end");
                     invalid = true;
-                    break;
+                    collecting = false;
+                    offset += info.Length;
+                    continue;
                 }
             }
             body.push_back({address, info.Length, info});
             offset += info.Length;
-            if (crossing) break;
+            if (crossing) collecting = false;
         }
-        if (invalid || body.size() < 3) continue;
+        if (invalid) {
+            skip("instruction crosses the range end");
+            continue;
+        }
+        if (body.size() < 3) continue;
         decoded = true;
         const auto at = [&](const std::size_t k) { return seg + body[k].Offset; };
         std::map<std::size_t, std::vector<std::size_t>> tables;
