@@ -234,7 +234,12 @@ bool DecodeInto(std::span<const std::uint8_t> jpeg, std::uint32_t denominator, P
     int colorspace = 0;
     int width = 0;
     int height = 0;
-    if (!readTurboHeader(handle, jpeg, "Jpeg::DecodeScaled", colorspace, width, height)) return false;
+    if (!readTurboHeader(handle, jpeg, "Jpeg::DecodeScaled", colorspace, width, height)) {
+        if (denominator == 1) {
+            return decodeStbiFallback(jpeg, format, output, pitch, outWidth, outHeight, outSourceChannels);
+        }
+        return false;
+    }
     if (colorspace == TJCS_CMYK || colorspace == TJCS_YCCK) {
         if (denominator != 1) {
             throw std::runtime_error("Jpeg::DecodeScaled: scaled decoding of a CMYK or YCCK image is not implemented");

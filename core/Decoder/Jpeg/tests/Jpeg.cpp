@@ -240,5 +240,56 @@ int main() {
     Require(!Decoder::Jpeg::DecodePlanarYuv(garbage, 1).has_value());
     Require(!Decoder::Jpeg::DecodePlanarYuv(truncated, 1).has_value());
 
+    std::vector<std::uint8_t> rgba(width * height * 4);
+    std::vector<std::uint8_t> bgra(width * height * 4);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(width) * height; ++i) {
+        rgba[i * 4 + 0] = rgb[i * 3 + 0];
+        rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        rgba[i * 4 + 3] = 0x7F;
+        bgra[i * 4 + 0] = rgb[i * 3 + 2];
+        bgra[i * 4 + 1] = rgb[i * 3 + 1];
+        bgra[i * 4 + 2] = rgb[i * 3 + 0];
+        bgra[i * 4 + 3] = 0x33;
+    }
+    const auto rgbaJpeg = Decoder::Jpeg::Encode(rgba, width, height, Decoder::Jpeg::PixelFormat::Rgba, 90);
+    const auto bgraJpeg = Decoder::Jpeg::Encode(bgra, width, height, Decoder::Jpeg::PixelFormat::Bgra, 90);
+    Require(rgbaJpeg == rgbJpeg);
+    Require(bgraJpeg == rgbJpeg);
+
+    const std::uint32_t customPitch = width * 4 + 16;
+    std::vector<std::uint8_t> decodedRgba(static_cast<std::size_t>(customPitch) * height, 0x55);
+    std::vector<std::uint8_t> decodedBgra(static_cast<std::size_t>(customPitch) * height, 0x55);
+    std::uint32_t outW = 0;
+    std::uint32_t outH = 0;
+    std::uint32_t outC = 0;
+    Require(Decoder::Jpeg::DecodeInto(rgbJpeg, 1, Decoder::Jpeg::PixelFormat::Rgba, decodedRgba, customPitch, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 3);
+    Require(Decoder::Jpeg::DecodeInto(rgbJpeg, 1, Decoder::Jpeg::PixelFormat::Bgra, decodedBgra, customPitch, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 3);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const std::size_t srcIdx = (static_cast<std::size_t>(y) * width + x) * 3;
+            const std::size_t dstIdx = static_cast<std::size_t>(y) * customPitch + static_cast<std::size_t>(x) * 4;
+            Require(decodedRgba[dstIdx + 0] == rgbImage->pixels[srcIdx + 0]);
+            Require(decodedRgba[dstIdx + 1] == rgbImage->pixels[srcIdx + 1]);
+            Require(decodedRgba[dstIdx + 2] == rgbImage->pixels[srcIdx + 2]);
+            Require(decodedRgba[dstIdx + 3] == 0xFF);
+            Require(decodedBgra[dstIdx + 0] == rgbImage->pixels[srcIdx + 2]);
+            Require(decodedBgra[dstIdx + 1] == rgbImage->pixels[srcIdx + 1]);
+            Require(decodedBgra[dstIdx + 2] == rgbImage->pixels[srcIdx + 0]);
+            Require(decodedBgra[dstIdx + 3] == 0xFF);
+        }
+        for (std::uint32_t pad = width * 4; pad < customPitch; ++pad) {
+            Require(decodedRgba[static_cast<std::size_t>(y) * customPitch + pad] == 0x55);
+            Require(decodedBgra[static_cast<std::size_t>(y) * customPitch + pad] == 0x55);
+        }
+    }
+
+    std::vector<std::uint8_t> decodedGray(static_cast<std::size_t>(width) * height);
+    Require(Decoder::Jpeg::DecodeInto(grayJpeg, 1, Decoder::Jpeg::PixelFormat::Gray, decodedGray, 0, outW, outH, outC));
+    Require(outW == width && outH == height && outC == 1);
+    Require(decodedGray == grayImage->pixels);
+
     return 0;
 }

@@ -466,7 +466,7 @@ bool scanMarkers(InputStream& stream, ReadUntil until) {
                 at += next == 0xFF ? 1 : 2;
             }
             if (stream.inScan) {
-                if (at >= data.size()) at = data.size() - 1;
+                if (at >= data.size() && !data.empty()) at = data.size() - 1;
                 return false;
             }
         }
