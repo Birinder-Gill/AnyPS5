@@ -44,6 +44,8 @@
 #include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <xxhash.h>
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -348,6 +350,47 @@ bool IsDriverDictionary(const ComputeBinaryKey& key) {
 	                          std::string_view::npos;
 }
 
+struct DriverDictionaryRegistry {
+	std::mutex                                                 mutex;
+	std::unordered_map<VkDevice, std::unordered_set<uint64_t>> loaded;
+};
+
+DriverDictionaryRegistry& LoadedDriverDictionaries() {
+	static DriverDictionaryRegistry registry;
+	return registry;
+}
+
+bool DriverDictionariesLoaded(vk::Device device, std::span<const ComputeBinaryRecord> records) {
+	auto&           registry = LoadedDriverDictionaries();
+	std::lock_guard lock(registry.mutex);
+	const auto      it = registry.loaded.find(static_cast<VkDevice>(device));
+	if (it == registry.loaded.end()) return false;
+	return std::ranges::all_of(records, [&](const ComputeBinaryRecord& record) {
+		return !IsDriverDictionary(record.key) || it->second.contains(record.checksum);
+	});
+}
+
+void RememberDriverDictionaries(vk::Device device, std::span<const ComputeBinaryRecord> records) {
+	auto&           registry = LoadedDriverDictionaries();
+	std::lock_guard lock(registry.mutex);
+	auto&           set = registry.loaded[static_cast<VkDevice>(device)];
+	for (const auto& record: records) {
+		if (!IsDriverDictionary(record.key)) continue;
+		if (set.size() >= 64 && !set.contains(record.checksum)) set.clear();
+		set.insert(record.checksum);
+	}
+}
+
+void ForgetDriverDictionaries(vk::Device device, std::span<const ComputeBinaryRecord> records) {
+	auto&           registry = LoadedDriverDictionaries();
+	std::lock_guard lock(registry.mutex);
+	const auto      it = registry.loaded.find(static_cast<VkDevice>(device));
+	if (it == registry.loaded.end()) return;
+	for (const auto& record: records) {
+		if (IsDriverDictionary(record.key)) it->second.erase(record.checksum);
+	}
+}
+
 struct ComputeBinaryHandles {
 	vk::Device                         device;
 	std::vector<vk::PipelineBinaryKHR> handles;
@@ -464,10 +507,9 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	}
 	const auto is_dictionary = [](const ComputeBinaryRecord& record) { return IsDriverDictionary(record.key); };
 	const auto dictionaries  = omit_driver_dictionary ? std::ranges::count_if(records, is_dictionary) : 0;
-	const bool omit          = dictionaries != 0 && std::cmp_not_equal(dictionaries, header.count);
-	uint32_t   count         = 0;
-	std::vector<vk::PipelineBinaryKeyKHR>  keys(header.count);
-	std::vector<vk::PipelineBinaryDataKHR> data(header.count);
+	const bool can_omit      = dictionaries != 0 && std::cmp_not_equal(dictionaries, header.count);
+	std::vector<vk::PipelineBinaryKeyKHR>  all_keys(header.count);
+	std::vector<vk::PipelineBinaryDataKHR> all_data(header.count);
 	std::vector<std::vector<uint8_t>>      stored(shared ? header.count : 0);
 	uint64_t                               total = 0;
 	for (uint32_t i = 0; i < header.count; i++) {
@@ -491,38 +533,59 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 			}
 			offset += record.size;
 		}
-		if (!omit || !is_dictionary(record)) {
-			keys[count].keySize = record.key.size;
-			std::memcpy(keys[count].key.data(), record.key.bytes.data(), record.key.size);
-			data[count].dataSize = record.size;
-			data[count].pData    = blob;
-			count++;
-		}
+		all_keys[i].keySize = record.key.size;
+		std::memcpy(all_keys[i].key.data(), record.key.bytes.data(), record.key.size);
+		all_data[i].dataSize = record.size;
+		all_data[i].pData    = blob;
 	}
 	if (offset != bytes.size()) {
 		lookup.reason = "size";
 		return std::nullopt;
 	}
-	const vk::PipelineBinaryKeysAndDataKHR keys_and_data {.binaryCount         = count,
-	                                                      .pPipelineBinaryKeys = keys.data(),
-	                                                      .pPipelineBinaryData = data.data()};
-	const vk::PipelineBinaryCreateInfoKHR  create {.pKeysAndDataInfo = &keys_and_data};
-	ComputeBinaryHandles                   handles(device, count);
-	vk::PipelineBinaryHandlesInfoKHR       created {.pipelineBinaryCount = count,
-	                                                .pPipelineBinaries   = handles.handles.data()};
-	const auto result = device.createPipelineBinariesKHR(&create, nullptr, &created);
-	if (result == vk::Result::eErrorDeviceLost) {
-		return result;
+	const auto try_restore = [&](bool omit) -> std::optional<vk::Result> {
+		uint32_t                               count = 0;
+		std::vector<vk::PipelineBinaryKeyKHR>  keys(header.count);
+		std::vector<vk::PipelineBinaryDataKHR> data(header.count);
+		for (uint32_t i = 0; i < header.count; i++) {
+			if (omit && is_dictionary(records[i])) continue;
+			keys[count] = all_keys[i];
+			data[count] = all_data[i];
+			count++;
+		}
+		const vk::PipelineBinaryKeysAndDataKHR keys_and_data {.binaryCount         = count,
+		                                                      .pPipelineBinaryKeys = keys.data(),
+		                                                      .pPipelineBinaryData = data.data()};
+		const vk::PipelineBinaryCreateInfoKHR  create {.pKeysAndDataInfo = &keys_and_data};
+		ComputeBinaryHandles                   handles(device, count);
+		vk::PipelineBinaryHandlesInfoKHR       created {.pipelineBinaryCount = count,
+		                                                .pPipelineBinaries   = handles.handles.data()};
+		const auto result = device.createPipelineBinariesKHR(&create, nullptr, &created);
+		if (result == vk::Result::eErrorDeviceLost) {
+			return result;
+		}
+		if (result != vk::Result::eSuccess) {
+			lookup = {.reason = "driver-binaries", .result = result};
+			return std::nullopt;
+		}
+		vk::PipelineBinaryInfoKHR binaries {.pNext             = info.pNext,
+		                                    .binaryCount       = count,
+		                                    .pPipelineBinaries = handles.handles.data()};
+		const auto saved_next = info.pNext;
+		info.pNext            = &binaries;
+		auto out              = instantiate();
+		info.pNext            = saved_next;
+		return out;
+	};
+	const bool omit_now = can_omit && DriverDictionariesLoaded(device, records);
+	auto       restored = try_restore(omit_now);
+	if (!restored && omit_now && std::string_view(lookup.reason) == "driver-pipeline") {
+		ForgetDriverDictionaries(device, records);
+		restored = try_restore(false);
 	}
-	if (result != vk::Result::eSuccess) {
-		lookup = {.reason = "driver-binaries", .result = result};
-		return std::nullopt;
+	if (restored && *restored == vk::Result::eSuccess && dictionaries != 0) {
+		RememberDriverDictionaries(device, records);
 	}
-	vk::PipelineBinaryInfoKHR binaries {.pNext             = info.pNext,
-	                                    .binaryCount       = count,
-	                                    .pPipelineBinaries = handles.handles.data()};
-	info.pNext = &binaries;
-	return instantiate();
+	return restored;
 }
 
 uint64_t ProcessId() {

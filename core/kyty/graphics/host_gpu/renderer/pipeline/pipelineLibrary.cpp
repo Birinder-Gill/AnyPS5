@@ -481,9 +481,9 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 		return false;
 	}
 	const bool cache_only = mode == LinkMode::CacheOnly;
-	if (cache_only && !m_graphics.pipeline_cache_lookup_enabled) return false;
+	if (cache_only && !Restorable()) return false;
 	const bool native  = pipeline.native_bindings;
-	const auto layouts = Layouts(stages, native, cache_only);
+	const auto layouts = Layouts(stages, native, false);
 	if (!layouts.Valid()) {
 		return false;
 	}
@@ -501,8 +501,8 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 	const auto vertex_input      = mesh ? nullptr : request(PipelineLibraryPart::VertexInput);
 	const auto fragment_output   = request(PipelineLibraryPart::FragmentOutput);
 	if (mode != LinkMode::Build) {
-		const bool fragment_ready          = ReadyFromCache(fragment_shader, !cache_only);
-		const bool pre_rasterization_ready = ReadyFromCache(pre_rasterization, !cache_only);
+		const bool fragment_ready          = ReadyFromCache(fragment_shader, true);
+		const bool pre_rasterization_ready = ReadyFromCache(pre_rasterization, true);
 		if (!fragment_ready || !pre_rasterization_ready) {
 			return false;
 		}
@@ -660,6 +660,16 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 		prepare(PipelineLibraryPart::FragmentOutput);
 	}
 	return done;
+}
+
+bool PipelineLibraries::LibrariesOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
+	if (!PipelineBinariesUsable(m_graphics) || !Eligible(stages)) return false;
+	const auto layouts = Layouts(stages, native, false);
+	if (!layouts.Valid()) return false;
+	const auto on_disk = [&](PipelineLibraryPart part) {
+		return GraphicsPipelineLibraryOnDisk(m_graphics, layouts.Of(part), key, stages, part);
+	};
+	return on_disk(PipelineLibraryPart::PreRasterization) && on_disk(PipelineLibraryPart::FragmentShader);
 }
 
 bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile) {

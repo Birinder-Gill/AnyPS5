@@ -5039,11 +5039,13 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 			if (m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) {
 				Pipeline probe;
 				CreateGraphicsPipelineLayout(m_graphics, probe, key, stages);
-				on_disk = GraphicsPipelineWholeOnDisk(m_graphics, probe.pipeline_layout, key, stages);
+				on_disk = GraphicsPipelineWholeOnDisk(m_graphics, probe.pipeline_layout, key, stages) ||
+				          (m_libraries != nullptr &&
+				           m_libraries->LibrariesOnDisk(key, stages, probe.native_bindings));
 				DestroyPreparedPipeline(probe);
 				if (on_disk) return;
 			}
-			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, GraphicsProbe::Whole);
+			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, GraphicsProbe::CachedLibraries);
 			if (cache_hit) return;
 		}
 #endif
