@@ -2360,7 +2360,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
     return MapAnonymous(addr, len, prot, flags, alignment, exclusive, false);
 }
 
-int DoMapZero(void** addr, size_t len, int prot, int flags) {
+int DoMapZero_nid_no_patch(void** addr, size_t len, int prot, int flags) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
 #ifdef _WIN32

@@ -1012,6 +1012,19 @@ bool IsBacked(uint64_t vaddr, uint64_t size) {
 	return Pages().AllBacked(vaddr >> PageBits, ((vaddr + size - 1u) >> PageBits) + 1);
 }
 
+bool IsBackedOrZero(uint64_t vaddr, uint64_t size) {
+	if (!ValidRange(vaddr, size)) return false;
+	const auto& pages = Pages();
+	const auto first = vaddr >> PageBits;
+	const auto end = ((vaddr + size - 1u) >> PageBits) + 1;
+	if (pages.AllBacked(first, end)) return true;
+	for (auto page = first; page < end; ++page) {
+		const auto entry = pages.Load(page);
+		if (entry == 0 || entry == PrivateEntry) return false;
+	}
+	return true;
+}
+
 bool InGuestSpace(uint64_t vaddr, uint64_t size) {
 	return ValidRange(vaddr, size) && ViewEnabled() && vaddr < State().guest_bytes && size <= State().guest_bytes - vaddr;
 }
@@ -1120,6 +1133,16 @@ uint64_t DirectMappedBytes() {
 
 bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	if (data == nullptr || !Shim::IsBacked(vaddr, size)) return false;
+	auto* destination = static_cast<uint8_t*>(data);
+	ForEachRun(
+	    vaddr, size,
+	    [&](uint64_t offset, uint64_t start, uint64_t bytes) { CopyFromView(destination + (start - vaddr), offset, bytes); },
+	    [&](uint64_t start, uint64_t bytes) { std::memset(destination + (start - vaddr), 0, bytes); });
+	return true;
+}
+
+bool TryReadBackingOrZero(uint64_t vaddr, void* data, uint64_t size) {
+	if (data == nullptr || !Shim::IsBackedOrZero(vaddr, size)) return false;
 	auto* destination = static_cast<uint8_t*>(data);
 	ForEachRun(
 	    vaddr, size,
@@ -1401,6 +1424,10 @@ bool TryGetBackingFileBlocks(uint64_t& guest, uint64_t& direct) {
 
 bool IsBackingReadable(uint64_t vaddr, uint64_t size) {
 	return Shim::IsBacked(vaddr, size);
+}
+
+bool IsBackingOrZeroReadable(uint64_t vaddr, uint64_t size) {
+	return Shim::IsBackedOrZero(vaddr, size);
 }
 
 uint64_t BackingEpoch() noexcept {

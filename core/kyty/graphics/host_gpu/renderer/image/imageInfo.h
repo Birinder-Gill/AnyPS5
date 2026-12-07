@@ -12,6 +12,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -164,6 +165,19 @@ struct ImageInfo {
 	}
 	[[nodiscard]] int32_t SliceOf(const ImageInfo& container, int32_t mip) const noexcept;
 };
+
+struct ColorMetadataSubresource {
+	uint64_t canonical_base = 0;
+	uint64_t offset         = 0;
+	uint64_t size           = 0;
+	uint64_t total_size     = 0;
+};
+
+[[nodiscard]] std::optional<ColorMetadataSubresource>
+MapColorMetadataSubresource(const ImageInfo& host, const ImageInfo& view) noexcept;
+[[nodiscard]] bool CoversColorMetadataSurface(const ImageInfo&        host,
+                                              std::optional<uint64_t> host_metadata_base,
+                                              const ImageInfo&        view) noexcept;
 
 [[nodiscard]] inline bool IsPromotedR8(const ImageInfo& info) {
 	return info.guest_format == Prospero::BufferFormat::k8UInt && info.pixel_format == vk::Format::eR32Uint &&

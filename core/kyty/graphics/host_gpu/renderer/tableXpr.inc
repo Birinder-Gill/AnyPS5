@@ -989,10 +989,8 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 					clear_epoch = textures.ColorClearEpoch();
 					sampled     = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
 					const auto& want = dep.desc.info.metadata;
-					const auto& held_meta = image->info.metadata;
 					if (!sampled && view && want.kind == ImageMetadataKind::Dcc &&
-					    held_meta.kind == want.kind && held_meta.range == want.range &&
-					    held_meta.compression == want.compression &&
+					    CoversColorMetadataSurface(image->info, image->color_metadata_base, dep.desc.info) &&
 					    !dep.desc.info.HasStencil() && !image->info.HasStencil() && !image->info.IsDepth() &&
 					    !TableRefreshPending(*image, dep.desc) &&
 					    textures.ColorClearSettled(dep.desc, dep.clear_memo)) {

@@ -431,9 +431,6 @@ const char* CheckBufferCharges(GraphicContext& graphics, CommandScheduler& sched
 }
 
 const char* CheckVramBudget(GraphicContext& graphics, TextureCache& textures, BufferCache& buffers) {
-	if (const auto* failure = CheckDescriptorPoolRetirement(graphics)) {
-		return failure;
-	}
 	const auto tex_stop_large  = VramBudgetTestAccess::TextureStop(textures);
 	const auto tex_pressure_large = VramBudgetTestAccess::TexturePressure(textures);
 	const auto tex_critical_large = VramBudgetTestAccess::TextureCritical(textures);
@@ -1009,6 +1006,11 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 		return "the driver reported an empty device-local memory budget";
 	}
 	VramBudgetTestAccess::SetReportedMemory(graphics, (address == 0 ? 16 : 6) * GiB, 0);
+	if (address == 0 && !spill_content) {
+		if (const auto* failure = CheckDescriptorPoolRetirement(graphics)) {
+			return failure;
+		}
+	}
 
 	RenderContext    renderer(graphics);
 	CommandProcessor producer(renderer, 0);

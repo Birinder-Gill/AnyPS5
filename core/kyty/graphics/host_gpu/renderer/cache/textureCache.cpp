@@ -460,13 +460,13 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 		return IsUniformBytes(direct, mip_size, code) ? code : 0xff;
 	}
 	uint8_t code = 0;
-	if (!LibKernel::Memory::TryReadBacking(slice_addr, &code, sizeof(code))) {
+	if (!LibKernel::Memory::TryReadBackingOrZero(slice_addr, &code, sizeof(code))) {
 		readable = false;
 		return 0xff;
 	}
 	if (!DecodeColorClear(desc, code, clear.color)) return 0xff;
 	bytes.resize(mip_size);
-	if (!LibKernel::Memory::TryReadBacking(slice_addr, bytes.data(), bytes.size())) {
+	if (!LibKernel::Memory::TryReadBackingOrZero(slice_addr, bytes.data(), bytes.size())) {
 		readable = false;
 		return 0xff;
 	}
@@ -475,7 +475,7 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 
 [[nodiscard]] bool UncompressedColorCodes(uint64_t slice_addr, uint32_t mip_size, std::vector<uint8_t>& bytes) {
 	bytes.resize(mip_size);
-	return mip_size != 0 && LibKernel::Memory::TryReadBacking(slice_addr, bytes.data(), bytes.size()) &&
+	return mip_size != 0 && LibKernel::Memory::TryReadBackingOrZero(slice_addr, bytes.data(), bytes.size()) &&
 	       IsUniformBytes(bytes.data(), bytes.size(), 0xffu);
 }
 
@@ -912,7 +912,7 @@ bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool
 		return false;
 	}
 	if (dcc) {
-		if (!SameColorMetadataSurface(image->info.metadata, desc.info.metadata)) {
+		if (!CoversColorMetadataSurface(image->info, image->color_metadata_base, desc.info)) {
 			return false;
 		}
 		if (!ColorClearSettled(desc)) {
@@ -2842,10 +2842,34 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			m_surface_metas.erase(meta);
 			erased = true;
 		}
-		const bool meta_changed = !SameColorMetadataSurface(image.info.metadata, desc.info.metadata);
+		const bool meta_changed =
+		    !CoversColorMetadataSurface(image.info, image.color_metadata_base, desc.info);
 		if (erased || meta_changed) {
 			if (meta_changed) {
-				image.info.metadata = desc.info.metadata;
+				const auto& existing = image.info.metadata;
+				const auto  mapped   = MapColorMetadataSubresource(image.info, desc.info);
+				const bool  merge_color_meta =
+				    mapped.has_value() && image.color_metadata_base.has_value() &&
+				    *image.color_metadata_base == mapped->canonical_base &&
+				    existing.kind == desc.info.metadata.kind &&
+				    existing.compression == desc.info.metadata.compression &&
+				    existing.range.Valid() && desc.info.metadata.range.Valid() &&
+				    existing.range.address >= mapped->canonical_base &&
+				    existing.range.End() <= mapped->canonical_base + mapped->total_size &&
+				    existing.range.address <= desc.info.metadata.range.End() &&
+				    desc.info.metadata.range.address <= existing.range.End();
+				if (merge_color_meta) {
+					const auto begin =
+					    std::min(existing.range.address, desc.info.metadata.range.address);
+					const auto end =
+					    std::max(existing.range.End(), desc.info.metadata.range.End());
+					image.info.metadata       = desc.info.metadata;
+					image.info.metadata.range = {begin, end - begin};
+				} else {
+					image.info.metadata       = desc.info.metadata;
+					image.color_metadata_base = mapped ? std::optional<uint64_t> {mapped->canonical_base}
+					                                   : std::nullopt;
+				}
 				image.ContentChanged();
 			}
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -3270,7 +3294,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			lock_fail = ColorClearFailReason::KeyMiss;
 		} else if (expected_serial != nullptr &&
 		           (image->serial != *expected_serial ||
-		            !SameColorMetadataSurface(image->info.metadata, desc.info.metadata) ||
+		            !CoversColorMetadataSurface(image->info, image->color_metadata_base, desc.info) ||
 		            m_surface_metas.contains(desc.info.metadata.range.address))) {
 			lock_fail = ColorClearFailReason::MetaMismatch;
 		} else {
@@ -4710,6 +4734,10 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 	image.info.stencil = desc.info.stencil;
 	if (image.info.metadata != desc.info.metadata) {
 		image.info.metadata = desc.info.metadata;
+		image.color_metadata_base.reset();
+		if (const auto mapped = MapColorMetadataSubresource(image.info, desc.info)) {
+			image.color_metadata_base = mapped->canonical_base;
+		}
 		image.NotifyDccClearWatched();
 	}
 	if (desc.info.HasMetadata()) {

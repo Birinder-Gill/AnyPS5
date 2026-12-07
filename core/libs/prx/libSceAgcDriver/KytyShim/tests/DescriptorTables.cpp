@@ -11,6 +11,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "kernel/memory.h"
 #include "prx/libc/include/RunReport.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <spirv-tools/libspirv.hpp>
@@ -805,6 +806,20 @@ void CheckFixedTableMetadataBacking(GraphicContext& graphics, uint64_t address, 
 	      "unreadable DCC metadata reports a null image failure with the requested format");
 	Check(Profile::FailureSerial() == profile_failures, "the disabled frame profiler recorded no failures");
 	Profile::SetFailureSink(nullptr);
+
+#ifdef _WIN32
+	void* zero_metadata = reinterpret_cast<void*>(metadata);
+	if (DoMapZero_nid_no_patch(&zero_metadata, Page, 0x10, 0x10) != 0 || reinterpret_cast<uint64_t>(zero_metadata) != metadata) {
+		Check(false, "map DCC metadata as zero pages");
+		return;
+	}
+	Check(static_cast<bool>(RenderExecutorTestAccess::ResolveTableSlot(executor, root, dcc)),
+	      "fixed table slot resolves when the metadata is zero pages");
+	if (sceKernelMunmap(metadata, Page) != 0) {
+		Check(false, "unmap zero DCC metadata");
+		return;
+	}
+#endif
 
 	void* metadata_backing = reinterpret_cast<void*>(metadata);
 	if (sceKernelMapFlexibleMemory(&metadata_backing, Page, 3, 0x90) != 0 ||
@@ -1756,6 +1771,246 @@ void CheckHeapDccEpochFilters(GraphicContext& graphics, uint64_t address, uint64
 	finish(layout.value);
 }
 
+void CheckHeapDccSubviewCoverage(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	auto&      buffers  = renderer.GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer.UnmapMemory(address, bytes);
+	};
+	const auto base = (address + 0xffffu) & ~uint64_t {0xffffu};
+	if (base + 0x48000u > address + bytes) {
+		Check(false, "dcc subview: the guest mapping holds the multi-slice DCC image");
+		finish(nullptr);
+		return;
+	}
+	const auto set_dcc = [](IR::DescriptorValue& value, uint64_t metadata) {
+		value.dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+		value.dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+	};
+	const auto data             = base;
+	const auto metadata         = base + 0x20000u;
+	const auto settled_metadata = base + 0x28000u;
+	const auto other_metadata   = base + 0x30000u;
+	const auto merge_metadata   = base + 0x38000u;
+	const auto rev_metadata     = base + 0x40000u;
+	std::array<uint8_t, 8192>  codes {};
+	std::array<uint8_t, 12288> settled_codes {};
+	codes.fill(0xc0);
+	settled_codes.fill(0xff);
+	for (const auto meta_addr: {metadata, other_metadata, merge_metadata, rev_metadata}) {
+		Libs::LibKernel::Memory::WriteBacking(meta_addr, codes.data(), codes.size());
+		buffers.InvalidateMemory(meta_addr, codes.size());
+	}
+	Libs::LibKernel::Memory::WriteBacking(settled_metadata, settled_codes.data(), settled_codes.size());
+	buffers.InvalidateMemory(settled_metadata, settled_codes.size());
+	auto full_val = DedupTexture(data, Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::TileMode::kRenderTarget,
+	                             Prospero::ImageType::kColor2DArray);
+	full_val.dwords[4] = 1u;
+	set_dcc(full_val, metadata);
+
+	IR::ImageResource root;
+	root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "dcc subview: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "dcc subview: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+	std::vector<IR::DescriptorValue> values {full_val};
+	const auto                       dispatch = [&] {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		return admitted;
+	};
+	Check(dispatch(), "dcc subview: the heap admits the 2-layer DCC array");
+	const auto id0 = ImageHeapTestAccess::BoundImage(heap, full_val);
+	Check(static_cast<bool>(id0), "dcc subview: the 2-layer DCC array binds");
+	if (!id0) {
+		finish(layout.value);
+		return;
+	}
+	auto&      shared_image = textures.GetImage(id0);
+	const auto slice_stride =
+	    shared_image.info.tiled_slice_stride != 0 ? shared_image.info.tiled_slice_stride : shared_image.info.data.size / 2u;
+	const auto meta_size  = shared_image.info.metadata.range.size;
+	const auto meta_slice = meta_size / 2u;
+	Check(meta_slice != 0u && meta_size == 2u * meta_slice &&
+	          shared_image.info.metadata.range == GuestRange {metadata, meta_size} &&
+	          shared_image.color_metadata_base == metadata,
+	      "dcc subview: the initial 2-layer image records the full metadata range and base");
+
+	auto sub_slice0      = full_val;
+	sub_slice0.dwords[4] = 0u;
+	auto sub_slice1      = DedupTexture(data + slice_stride, Prospero::BufferFormat::k8_8_8_8UNorm,
+	                                    Prospero::TileMode::kRenderTarget, Prospero::ImageType::kColor2DArray);
+	sub_slice1.dwords[4] = 0u;
+	set_dcc(sub_slice1, metadata + meta_slice);
+
+	shared_image.MarkGpuModified();
+	(void)shared_image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+	                               vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+	values = {full_val, sub_slice0, sub_slice1};
+	Check(dispatch(), "dcc subview: the heap admits the full view alongside 1-slice sub-views");
+	Check(ImageHeapTestAccess::BoundImage(heap, full_val) == id0 &&
+	          ImageHeapTestAccess::BoundImage(heap, sub_slice0) == id0 &&
+	          ImageHeapTestAccess::BoundImage(heap, sub_slice1) == id0,
+	      "dcc subview: all sub-views resolve onto the shared 2-layer image");
+	const auto steady_ver     = shared_image.ContentVersion();
+	const auto retry_before   = ImageHeapTestAccess::RetryBarriers(heap);
+	const auto transit_before = ImageHeapTestAccess::TransitBarriers(heap);
+	for (uint32_t i = 0; i < 8u; ++i) {
+		Check(dispatch(), "dcc subview: steady rebinds keep all views bound");
+	}
+	Check(shared_image.info.metadata.range == GuestRange {metadata, meta_size},
+	      "dcc subview: 1-slice sub-views do not shrink the cached image metadata range");
+	Check(shared_image.ContentVersion() == steady_ver,
+	      "dcc subview: 1-slice sub-views preserve ContentVersion across steady rebinds");
+	Check(ImageHeapTestAccess::RetryBarriers(heap) - retry_before == 0u,
+	      "dcc subview: steady rebinds across sub-views emit zero retry clear barriers");
+	Check(ImageHeapTestAccess::TransitBarriers(heap) - transit_before == 0u,
+	      "dcc subview: steady rebinds across sub-views emit zero read-transition barriers");
+
+	auto sampled_res           = root;
+	sampled_res.resource_class = IR::ImageResourceClass::Sampled;
+	sampled_res.numeric_class  = Prospero::TextureNumericClass::Float;
+	sampled_res.read           = true;
+	const auto full_tex        = executor.ResolveTexture(sampled_res, full_val, true);
+	const auto sub0_tex        = executor.ResolveTexture(sampled_res, sub_slice0, true);
+	const auto sub1_tex        = executor.ResolveTexture(sampled_res, sub_slice1, true);
+	Check(full_tex.image_id == id0 && sub0_tex.image_id == id0 && sub1_tex.image_id == id0,
+	      "dcc subview: ResolveTexture maps full and slice sub-views to the same image");
+	Check(shared_image.ContentVersion() == steady_ver,
+	      "dcc subview: direct ResolveTexture calls across sub-views preserve ContentVersion");
+	const auto serial    = shared_image.serial;
+	const auto sub1_view = TextureCache::ComputeColorClearView(sub1_tex.desc, 0u);
+	Check(textures.ColorClearApplied(id0, full_tex.desc, nullptr, nullptr, nullptr, &serial) &&
+	          textures.ColorClearApplied(id0, sub0_tex.desc, nullptr, nullptr, nullptr, &serial) &&
+	          textures.ColorClearApplied(id0, sub1_tex.desc, nullptr, nullptr, &sub1_view, &serial),
+	      "dcc subview: ColorClearApplied accepts full and slice sub-views under the covering range");
+	Check(CoversColorMetadataSurface(shared_image.info, shared_image.color_metadata_base, sub0_tex.desc.info) &&
+	          CoversColorMetadataSurface(shared_image.info, shared_image.color_metadata_base, sub1_tex.desc.info),
+	      "dcc subview: CoversColorMetadataSurface proves both slice metadata ranges");
+
+	Check(!CoversColorMetadataSurface(shared_image.info, std::nullopt, sub1_tex.desc.info),
+	      "dcc subview: covering bytes alone do not prove a subresource mapping");
+	auto swapped_sub0                   = sub0_tex.desc.info;
+	swapped_sub0.metadata.range.address = metadata + meta_slice;
+	auto swapped_sub1                   = sub1_tex.desc.info;
+	swapped_sub1.metadata.range.address = metadata;
+	Check(!CoversColorMetadataSurface(shared_image.info, shared_image.color_metadata_base, swapped_sub0) &&
+	          !CoversColorMetadataSurface(shared_image.info, shared_image.color_metadata_base, swapped_sub1),
+	      "dcc subview: swapped slice metadata addresses inside covering range are rejected");
+
+	auto settled_full = full_val;
+	set_dcc(settled_full, settled_metadata + meta_slice);
+	auto settled_sub0 = sub_slice0;
+	set_dcc(settled_sub0, settled_metadata);
+	const auto settled_full_tex = executor.ResolveTexture(sampled_res, settled_full, true);
+	Check(settled_full_tex.image_id == id0 &&
+	          shared_image.info.metadata.range == GuestRange {settled_metadata + meta_slice, meta_size} &&
+	          shared_image.color_metadata_base == settled_metadata + meta_slice &&
+	          textures.IsSampledImageCurrent(id0, settled_full_tex.desc, true),
+	      "dcc subview: settled full view sets base at settled_metadata + meta_slice");
+	const auto settled_ver = shared_image.ContentVersion();
+	(void)executor.ResolveTexture(sampled_res, settled_sub0, true);
+	Check(shared_image.info.metadata.range == GuestRange {settled_metadata, meta_slice} &&
+	          shared_image.color_metadata_base == settled_metadata &&
+	          shared_image.ContentVersion() > settled_ver &&
+	          !textures.IsSampledImageCurrent(id0, settled_full_tex.desc, true) &&
+	          !CoversColorMetadataSurface(shared_image.info, shared_image.color_metadata_base,
+	                                      settled_full_tex.desc.info),
+	      "dcc subview: mismatched layer-0 metadata base does not union and invalidates prior settled full view");
+
+	auto valid_settled_full = full_val;
+	set_dcc(valid_settled_full, settled_metadata);
+	auto valid_settled_sub1 = sub_slice1;
+	set_dcc(valid_settled_sub1, settled_metadata + meta_slice);
+	const auto valid_settled_full_tex = executor.ResolveTexture(sampled_res, valid_settled_full, true);
+	const auto valid_settled_ver      = shared_image.ContentVersion();
+	(void)executor.ResolveTexture(sampled_res, settled_sub0, true);
+	(void)executor.ResolveTexture(sampled_res, valid_settled_sub1, true);
+	Check(valid_settled_full_tex.image_id == id0 &&
+	          shared_image.info.metadata.range == GuestRange {settled_metadata, meta_size} &&
+	          shared_image.color_metadata_base == settled_metadata &&
+	          shared_image.ContentVersion() == valid_settled_ver &&
+	          textures.IsSampledImageCurrent(id0, valid_settled_full_tex.desc, true),
+	      "dcc subview: matching layer-0 metadata base preserves settled full coverage");
+
+	auto disjoint_val = full_val;
+	set_dcc(disjoint_val, other_metadata);
+	const auto disjoint_tex = executor.ResolveTexture(sampled_res, disjoint_val, true);
+	Check(disjoint_tex.image_id == id0 && shared_image.ContentVersion() > valid_settled_ver &&
+	          shared_image.info.metadata.range == GuestRange {other_metadata, meta_size} &&
+	          shared_image.color_metadata_base == other_metadata,
+	      "dcc subview: a disjoint metadata address updates image metadata, base, and ContentVersion");
+
+	auto merge_sub0 = sub_slice0;
+	set_dcc(merge_sub0, merge_metadata);
+	auto merge_sub1 = sub_slice1;
+	set_dcc(merge_sub1, merge_metadata + meta_slice);
+	auto merge_full = full_val;
+	set_dcc(merge_full, merge_metadata);
+	(void)executor.ResolveTexture(sampled_res, merge_sub0, true);
+	Check(shared_image.info.metadata.range == GuestRange {merge_metadata, meta_slice} &&
+	          shared_image.color_metadata_base == merge_metadata,
+	      "dcc subview: resolving a disjoint 1-slice sub-view switches to that slice");
+	(void)executor.ResolveTexture(sampled_res, merge_sub1, true);
+	Check(shared_image.info.metadata.range == GuestRange {merge_metadata, meta_size} &&
+	          shared_image.color_metadata_base == merge_metadata,
+	      "dcc subview: adjacent slice sub-views widen metadata to cover both slices");
+	const auto merged_ver     = shared_image.ContentVersion();
+	const auto merge_full_tex = executor.ResolveTexture(sampled_res, merge_full, true);
+	Check(shared_image.ContentVersion() == merged_ver &&
+	          shared_image.info.metadata.range == GuestRange {merge_metadata, meta_size} &&
+	          CoversColorMetadataSurface(shared_image.info, shared_image.color_metadata_base,
+	                                     merge_full_tex.desc.info),
+	      "dcc subview: subsequent full-view resolution reuses merged metadata without ContentVersion churn");
+
+	auto rev_sub1 = sub_slice1;
+	set_dcc(rev_sub1, rev_metadata + meta_slice);
+	auto rev_sub0 = sub_slice0;
+	set_dcc(rev_sub0, rev_metadata);
+	auto rev_full = full_val;
+	set_dcc(rev_full, rev_metadata);
+	(void)executor.ResolveTexture(sampled_res, rev_sub1, true);
+	Check(shared_image.info.metadata.range == GuestRange {rev_metadata + meta_slice, meta_slice} &&
+	          shared_image.color_metadata_base == rev_metadata,
+	      "dcc subview: reverse-order slice-1 sub-view records canonical layer-0 metadata base");
+	(void)executor.ResolveTexture(sampled_res, rev_sub0, true);
+	Check(shared_image.info.metadata.range == GuestRange {rev_metadata, meta_size} &&
+	          shared_image.color_metadata_base == rev_metadata,
+	      "dcc subview: reverse-order adjacent slice-0 widens metadata to full covering range");
+	const auto rev_ver      = shared_image.ContentVersion();
+	const auto rev_full_tex = executor.ResolveTexture(sampled_res, rev_full, true);
+	Check(shared_image.ContentVersion() == rev_ver &&
+	          shared_image.info.metadata.range == GuestRange {rev_metadata, meta_size} &&
+	          CoversColorMetadataSurface(shared_image.info, shared_image.color_metadata_base,
+	                                     rev_full_tex.desc.info),
+	      "dcc subview: reverse-order full-view resolution reuses merged metadata without ContentVersion churn");
+	finish(layout.value);
+}
+
 void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	{
 		RenderContext renderer(graphics);
@@ -1892,6 +2147,7 @@ void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t byte
 	CheckHeapMultiViewDcc(graphics, address, bytes);
 	CheckHeapDccEpochFilters(graphics, address, bytes);
 	CheckHeapDccAliasedAndNarrowScans(graphics, address, bytes);
+	CheckHeapDccSubviewCoverage(graphics, address, bytes);
 }
 
 void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t bytes) {

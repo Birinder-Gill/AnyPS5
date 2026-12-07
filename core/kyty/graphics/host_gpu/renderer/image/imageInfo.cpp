@@ -473,4 +473,130 @@ std::vector<vk::BufferImageCopy> ImageInfo::BufferCopiesLayers(uint32_t first, u
 	return copies;
 }
 
+std::optional<ColorMetadataSubresource>
+MapColorMetadataSubresource(const ImageInfo& host, const ImageInfo& view) noexcept {
+	if ((view.metadata.kind != ImageMetadataKind::Dcc &&
+	     view.metadata.kind != ImageMetadataKind::Cmask) ||
+	    !view.metadata.range.Valid()) {
+		return std::nullopt;
+	}
+	const uint32_t host_layers = host.TransferLayers();
+	if (host_layers == 0 || host.resources.levels == 0 ||
+	    host.resources.levels > host.mip_layout.size()) {
+		return std::nullopt;
+	}
+	TileSizeAlign                  host_total {};
+	std::array<TileSizeOffset, 16> host_mips {};
+	if (view.metadata.kind == ImageMetadataKind::Dcc) {
+		if (host.samples == 0 ||
+		    !TileGetDccSize(host.extent.width, host.extent.height, host_layers,
+		                    host.bytes_per_block, host.resources.levels, host.tile_mode,
+		                    host_total, static_cast<uint32_t>(std::countr_zero(host.samples)),
+		                    host_mips.data())) {
+			return std::nullopt;
+		}
+	} else {
+		if (!TileGetCmaskSize(host.extent.width, host.extent.height, host_layers,
+		                      host.resources.levels, host_total)) {
+			return std::nullopt;
+		}
+		host_mips[0] = {.size = static_cast<uint32_t>(host_total.size / host_layers), .offset = 0};
+	}
+	if (host_total.size == 0 || host_total.size % host_layers != 0) {
+		return std::nullopt;
+	}
+	const uint64_t total_size = host_total.size;
+	const uint64_t slice_size = total_size / host_layers;
+
+	if (view.data.address == host.data.address && view.tile_mode == host.tile_mode &&
+	    view.type == host.type && view.samples == host.samples &&
+	    view.bytes_per_block == host.bytes_per_block &&
+	    view.GetColorTransform() == host.GetColorTransform() && view.extent == host.extent &&
+	    view.resources.levels == host.resources.levels) {
+		const uint32_t view_layers = view.TransferLayers();
+		if (host.IsVolume()) {
+			if (view.data != host.data || view_layers != host_layers) {
+				return std::nullopt;
+			}
+		} else if (view_layers == 0 || view_layers > host_layers || !host.data.Valid() ||
+		           !view.data.Valid() || host.data.size % host_layers != 0 ||
+		           view.data.size % view.resources.layers != 0 ||
+		           view.data.size / view.resources.layers != host.data.size / host_layers) {
+			return std::nullopt;
+		}
+		const uint64_t expected_size = slice_size * view_layers;
+		if (view.metadata.range.size == expected_size &&
+		    GuestRange {view.metadata.range.address, total_size}.Valid()) {
+			return ColorMetadataSubresource {view.metadata.range.address, 0, expected_size,
+			                                 total_size};
+		}
+		return std::nullopt;
+	}
+
+	const int32_t mip   = view.MipOf(host);
+	const int32_t layer = mip >= 0 ? view.SliceOf(host, mip) : -1;
+	if (mip < 0 || layer < 0) {
+		return std::nullopt;
+	}
+	const auto u_mip       = static_cast<uint32_t>(mip);
+	const auto u_layer     = static_cast<uint32_t>(layer);
+	const auto view_layers = view.resources.layers;
+	if (u_mip >= host.resources.levels || u_layer >= host_layers || view_layers == 0 ||
+	    view_layers > host_layers - u_layer || host_mips[u_mip].size == 0) {
+		return std::nullopt;
+	}
+	uint64_t offset        = 0;
+	uint64_t expected_size = 0;
+	if (view_layers == 1) {
+		offset        = slice_size * u_layer + host_mips[u_mip].offset;
+		expected_size = host_mips[u_mip].size;
+	} else {
+		if (host_mips[u_mip].offset != 0 || host_mips[u_mip].size != slice_size) {
+			return std::nullopt;
+		}
+		offset        = slice_size * u_layer;
+		expected_size = slice_size * view_layers;
+	}
+	if (view.metadata.range.size != expected_size || offset > total_size ||
+	    expected_size > total_size - offset || view.metadata.range.address < offset) {
+		return std::nullopt;
+	}
+	const uint64_t canonical_base = view.metadata.range.address - offset;
+	if (!GuestRange {canonical_base, total_size}.Valid()) {
+		return std::nullopt;
+	}
+	return ColorMetadataSubresource {canonical_base, offset, expected_size, total_size};
+}
+
+bool CoversColorMetadataSurface(const ImageInfo&        host,
+                                std::optional<uint64_t> host_metadata_base,
+                                const ImageInfo&        view) noexcept {
+	if (host.metadata.kind != view.metadata.kind) {
+		return false;
+	}
+	if (host.metadata.kind != ImageMetadataKind::Dcc &&
+	    host.metadata.kind != ImageMetadataKind::Cmask) {
+		return host.metadata == view.metadata;
+	}
+	if (host.metadata.compression != view.metadata.compression || !host.metadata.range.Valid() ||
+	    !view.metadata.range.Valid()) {
+		return false;
+	}
+	const auto mapped = MapColorMetadataSubresource(host, view);
+	if (!mapped || !host_metadata_base) {
+		return SameColorMetadataSurface(host.metadata, view.metadata) && host.data == view.data &&
+		       host.extent == view.extent && host.resources == view.resources;
+	}
+	if (*host_metadata_base != mapped->canonical_base) {
+		return false;
+	}
+	if (host.metadata.range.address < *host_metadata_base ||
+	    host.metadata.range.End() > *host_metadata_base + mapped->total_size) {
+		return false;
+	}
+	const GuestRange expected {*host_metadata_base + mapped->offset, mapped->size};
+	return view.metadata.range == expected && host.metadata.range.address <= expected.address &&
+	       expected.End() <= host.metadata.range.End();
+}
+
 }

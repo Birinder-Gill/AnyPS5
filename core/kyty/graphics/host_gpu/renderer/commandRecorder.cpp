@@ -18,6 +18,7 @@ CommandStream::Chunk::~Chunk() {
 }
 
 void CommandStream::NextChunk(size_t bytes) {
+	m_last_memory_barrier = nullptr;
 	if (m_current != nullptr && m_output != nullptr) {
 		m_output->Push(std::move(m_chunks.back()));
 		m_chunks.clear();
@@ -42,6 +43,7 @@ void CommandStream::NextChunk(size_t bytes) {
 
 void CommandStream::Publish() {
 	EXIT_IF(m_output == nullptr);
+	m_last_memory_barrier = nullptr;
 	if (m_current != nullptr) {
 		_mm_sfence();
 		m_output->Push(std::move(m_chunks.back()));
@@ -52,6 +54,7 @@ void CommandStream::Publish() {
 
 std::vector<std::unique_ptr<CommandStream::Chunk>> CommandStream::TakeChunks() {
 	EXIT_IF(m_output != nullptr);
+	m_last_memory_barrier = nullptr;
 	std::vector<std::unique_ptr<Chunk>> chunks;
 	chunks.swap(m_chunks);
 	m_current = nullptr;
@@ -91,6 +94,29 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
                                       const vk::MemoryBarrier* memory, uint32_t buffer_count,
                                       const vk::BufferMemoryBarrier* buffers,
                                       uint32_t image_count, const vk::ImageMemoryBarrier* images) const {
+	if (m_stream != nullptr && dependency == vk::DependencyFlags {} && memory_count == 1 &&
+	    buffer_count == 0 && image_count == 0) {
+		EXIT_IF(memory->pNext != nullptr);
+		vk::MemoryBarrier2 converted {};
+		converted.srcStageMask =
+		    vk::PipelineStageFlags2 {static_cast<VkPipelineStageFlags>(src_stages)};
+		converted.srcAccessMask =
+		    vk::AccessFlags2 {static_cast<VkAccessFlags>(memory->srcAccessMask)};
+		converted.dstStageMask =
+		    vk::PipelineStageFlags2 {static_cast<VkPipelineStageFlags>(dst_stages)};
+		converted.dstAccessMask =
+		    vk::AccessFlags2 {static_cast<VkAccessFlags>(memory->dstAccessMask)};
+		if (m_stream->TryCoalesceMemoryBarrier2(converted)) {
+			++t_recorded_barriers;
+			return;
+		}
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
+		KYTY_FRAME_STAGE(Barriers);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
+		++t_recorded_barriers;
+		m_stream->RecordMemoryBarrier2(converted);
+		return;
+	}
 	const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
 	KYTY_FRAME_STAGE(Barriers);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
@@ -116,6 +142,22 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
 }
 
 void CommandRecorder::pipelineBarrier2(const vk::DependencyInfo& dependency) const {
+	if (m_stream != nullptr && dependency.pNext == nullptr &&
+	    dependency.dependencyFlags == vk::DependencyFlags {} &&
+	    dependency.memoryBarrierCount == 1 && dependency.bufferMemoryBarrierCount == 0 &&
+	    dependency.imageMemoryBarrierCount == 0) {
+		EXIT_IF(dependency.pMemoryBarriers->pNext != nullptr);
+		if (m_stream->TryCoalesceMemoryBarrier2(*dependency.pMemoryBarriers)) {
+			++t_recorded_barriers;
+			return;
+		}
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
+		KYTY_FRAME_STAGE(Barriers);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
+		++t_recorded_barriers;
+		m_stream->RecordMemoryBarrier2(*dependency.pMemoryBarriers);
+		return;
+	}
 	const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
 	KYTY_FRAME_STAGE(Barriers);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
