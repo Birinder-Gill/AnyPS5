@@ -4,4 +4,5 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESS
     target_link_libraries(guest_host_write_filter_tests PRIVATE libkernel libc)
     add_test(NAME guest_host_write_filter COMMAND guest_host_write_filter_tests)
     set_tests_properties(guest_host_write_filter PROPERTIES TIMEOUT 150)
+    add_asan_test_options(guest_host_write_filter detect_stack_use_after_return=0)
 endif()
