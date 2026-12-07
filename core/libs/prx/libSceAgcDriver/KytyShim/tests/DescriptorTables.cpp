@@ -11,6 +11,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "kernel/memory.h"
 #include "prx/libc/include/RunReport.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <spirv-tools/libspirv.hpp>
@@ -805,6 +806,20 @@ void CheckFixedTableMetadataBacking(GraphicContext& graphics, uint64_t address, 
 	      "unreadable DCC metadata reports a null image failure with the requested format");
 	Check(Profile::FailureSerial() == profile_failures, "the disabled frame profiler recorded no failures");
 	Profile::SetFailureSink(nullptr);
+
+#ifdef _WIN32
+	void* zero_metadata = reinterpret_cast<void*>(metadata);
+	if (DoMapZero(&zero_metadata, Page, 0x10, 0x10) != 0 || reinterpret_cast<uint64_t>(zero_metadata) != metadata) {
+		Check(false, "map DCC metadata as zero pages");
+		return;
+	}
+	Check(static_cast<bool>(RenderExecutorTestAccess::ResolveTableSlot(executor, root, dcc)),
+	      "fixed table slot resolves when the metadata is zero pages");
+	if (sceKernelMunmap(metadata, Page) != 0) {
+		Check(false, "unmap zero DCC metadata");
+		return;
+	}
+#endif
 
 	void* metadata_backing = reinterpret_cast<void*>(metadata);
 	if (sceKernelMapFlexibleMemory(&metadata_backing, Page, 3, 0x90) != 0 ||
