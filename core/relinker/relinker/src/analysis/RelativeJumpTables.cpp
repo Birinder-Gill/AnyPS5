@@ -1,12 +1,11 @@
-#include <unordered_map>
 #include <relinker/analysis/RelativeJumpTables.hpp>
 #include <codegen/x86/X64InstructionDecoder.hpp>
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <optional>
-#include <set>
 
 namespace Relinker {
 
@@ -35,7 +34,7 @@ bool OnlyPadding(std::span<const std::uint8_t> code, std::size_t from, std::size
             continue;
         }
         try {
-            const auto length = decoder.DecodeInstruction(code.data() + position, to - position).Length;
+            const auto length = decoder.Decode(code.data() + position, to - position);
             if (length == 0 || length > to - position || !IsNop(code, position, length)) return false;
             position += length;
         } catch (const Codegen::CodegenException&) {
@@ -45,7 +44,7 @@ bool OnlyPadding(std::span<const std::uint8_t> code, std::size_t from, std::size
     return true;
 }
 
-std::size_t TableEntries(std::span<const std::uint8_t> code, std::size_t table, std::size_t end, std::size_t firstTable, const std::vector<bool>& instructionStarts) {
+std::size_t TableEntries(std::span<const std::uint8_t> code, std::size_t table, std::size_t end, std::size_t firstTable, const std::vector<std::uint8_t>& instructionStarts) {
     std::size_t entries = 0;
     while (table + (entries + 1) * 4 <= end) {
         std::int32_t relative = 0;
@@ -53,13 +52,13 @@ std::size_t TableEntries(std::span<const std::uint8_t> code, std::size_t table, 
         if (relative < 0 && static_cast<std::uint64_t>(-static_cast<std::int64_t>(relative)) > table) break;
         if (relative > 0 && static_cast<std::uint64_t>(relative) > std::numeric_limits<std::int64_t>::max() - table) break;
         const auto destination = static_cast<std::int64_t>(table) + relative;
-        if (destination < 0 || destination >= static_cast<std::int64_t>(firstTable) || !instructionStarts[static_cast<std::size_t>(destination)]) break;
+        if (destination < 0 || destination >= static_cast<std::int64_t>(firstTable) || instructionStarts[static_cast<std::size_t>(destination)] == 0) break;
         ++entries;
     }
     return entries;
 }
 
-std::size_t TablesEnd(std::span<const std::uint8_t> code, std::size_t firstTable, const std::vector<TableLoad>& loads, const std::vector<bool>& instructionStarts) {
+std::size_t TablesEnd(std::span<const std::uint8_t> code, std::size_t firstTable, const std::vector<TableLoad>& loads, const std::vector<std::uint8_t>& instructionStarts) {
     auto table = firstTable;
     while (table < code.size()) {
         auto end = code.size();
@@ -71,6 +70,120 @@ std::size_t TablesEnd(std::span<const std::uint8_t> code, std::size_t firstTable
         if (std::none_of(loads.begin(), loads.end(), [&](const auto& load) { return load.Target == table; })) return table;
     }
     return table;
+}
+
+struct TrailingScanWorkspace {
+    std::vector<TableLoad> Loads;
+    std::vector<std::uint8_t> InstructionStarts;
+};
+
+struct EmbeddedScanState {
+    bool SawIndirectJumpInFunc = false;
+    std::optional<VirtualAddress> CandidateTable;
+};
+
+bool TestBit(const std::vector<std::uint64_t>& bits, const std::size_t index) {
+    return (bits[index >> 6] & (std::uint64_t{1} << (index & 63))) != 0;
+}
+
+bool SetBit(std::vector<std::uint64_t>& bits, const std::size_t index) {
+    auto& word = bits[index >> 6];
+    const auto bit = std::uint64_t{1} << (index & 63);
+    if ((word & bit) != 0) return false;
+    word |= bit;
+    return true;
+}
+
+bool AnyBitInRange(const std::vector<std::uint64_t>& bits, const std::size_t begin, const std::size_t end) {
+    if (begin >= end) return false;
+    const auto firstWord = begin >> 6;
+    const auto lastWord = (end - 1) >> 6;
+    if (firstWord == lastWord) {
+        const auto mask = (~std::uint64_t{0} << (begin & 63)) & (~std::uint64_t{0} >> ((64 - (end & 63)) & 63));
+        return (bits[firstWord] & mask) != 0;
+    }
+    const auto firstMask = ~std::uint64_t{0} << (begin & 63);
+    if ((bits[firstWord] & firstMask) != 0) return true;
+    for (std::size_t w = firstWord + 1; w < lastWord; ++w)
+        if (bits[w] != 0) return true;
+    const auto lastMask = ~std::uint64_t{0} >> ((64 - (end & 63)) & 63);
+    return (bits[lastWord] & lastMask) != 0;
+}
+
+std::size_t FindTrailingRelativeJumpTableWithWorkspace(
+    std::span<const std::uint8_t> code,
+    VirtualAddress codeAddress,
+    std::size_t* tableEnd,
+    std::size_t unwindEnd,
+    TrailingScanWorkspace& workspace,
+    EmbeddedScanState* embeddedState
+) {
+    if (code.size() > std::numeric_limits<VirtualAddress>::max() - codeAddress) {
+        throw RelinkerException("Text section range exceeds the address space");
+    }
+    const Codegen::X64InstructionDecoder decoder;
+    workspace.Loads.clear();
+    workspace.InstructionStarts.assign(code.size() + 1, 0);
+    std::size_t maxLoadTarget = 0;
+    bool flowEnded = false;
+    bool sawIndirectJump = false;
+    std::size_t lastIndirectJump = 0;
+    if (embeddedState != nullptr) {
+        embeddedState->SawIndirectJumpInFunc = false;
+        embeddedState->CandidateTable.reset();
+    }
+    for (std::size_t position = 0; position < code.size();) {
+        workspace.InstructionStarts[position] = 1;
+        if (flowEnded && sawIndirectJump && position <= maxLoadTarget) {
+            for (const auto& load : workspace.Loads) {
+                if (load.Target != position || load.At >= lastIndirectJump) continue;
+                const auto end = TablesEnd(code, position, workspace.Loads, workspace.InstructionStarts);
+                if (end == 0) continue;
+                const auto aligned = std::min<std::size_t>(code.size(), static_cast<std::size_t>(((codeAddress + end + 15) & ~VirtualAddress{15}) - codeAddress));
+                const auto checkedTo = std::max(aligned, std::min(code.size(), unwindEnd));
+                const bool toRangeEnd = OnlyPadding(code, end, code.size(), decoder);
+                if (!toRangeEnd && !OnlyPadding(code, end, checkedTo, decoder)) continue;
+                if (tableEnd) *tableEnd = toRangeEnd ? code.size() : checkedTo;
+                return position;
+            }
+        }
+        Codegen::DecodedInstructionInfo info;
+        try {
+            info = decoder.DecodeInstruction(code.data() + position, code.size() - position);
+        } catch (const Codegen::CodegenException&) {
+            break;
+        }
+        if (info.Length == 0 || info.Length > code.size() - position) break;
+        const auto next = position + info.Length;
+        const bool inFunc = position < unwindEnd && next <= unwindEnd;
+        if (info.HasRipRelativeDisp && !info.IsTwoByteOpcode && info.OpcodeOffset < info.Length && info.Length >= 4 && code[position + info.OpcodeOffset] == 0x8d) {
+            std::int32_t displacement = 0;
+            std::memcpy(&displacement, code.data() + next - 4, sizeof(displacement));
+            if (displacement > 0 && static_cast<std::uint64_t>(displacement) <= code.size() - next) {
+                const auto target = next + static_cast<std::size_t>(displacement);
+                if (target < code.size()) {
+                    workspace.Loads.push_back({position, target});
+                    if (target > maxLoadTarget) maxLoadTarget = target;
+                }
+                if (embeddedState != nullptr && inFunc && target >= unwindEnd) {
+                    const auto candidate = codeAddress + target;
+                    embeddedState->CandidateTable = embeddedState->CandidateTable ? std::min(*embeddedState->CandidateTable, candidate) : candidate;
+                }
+            }
+        }
+        if (info.FlowKind == Codegen::ControlFlowKind::IndirectJump) {
+            sawIndirectJump = true;
+            lastIndirectJump = position;
+            if (embeddedState != nullptr && inFunc)
+                embeddedState->SawIndirectJumpInFunc = true;
+        }
+        if (!IsNop(code, position, info.Length)) {
+            const bool directJumpOrCall = (info.Length == 5 && (code[position] == 0xe8 || code[position] == 0xe9)) || (info.Length == 2 && code[position] == 0xeb);
+            flowEnded = directJumpOrCall || info.FlowKind == Codegen::ControlFlowKind::Return || info.FlowKind == Codegen::ControlFlowKind::IndirectJump || info.FlowKind == Codegen::ControlFlowKind::Trap;
+        }
+        position = next;
+    }
+    return code.size();
 }
 
 bool IsInvalid64BitSingleByteOpcode(std::uint8_t opcode) {
@@ -259,63 +372,8 @@ std::size_t FindEmbeddedDataTableEnd(std::span<const std::uint8_t> code, Virtual
 }
 
 std::size_t FindTrailingRelativeJumpTable(std::span<const std::uint8_t> code, VirtualAddress codeAddress, std::size_t* tableEnd, std::size_t unwindEnd) {
-    if (code.size() > std::numeric_limits<VirtualAddress>::max() - codeAddress) {
-        throw RelinkerException("Text section range exceeds the address space");
-    }
-    const Codegen::X64InstructionDecoder decoder;
-    std::vector<TableLoad> loads;
-    std::unordered_map<std::size_t, std::vector<std::size_t>> loadsAt;
-    std::vector<bool> instructionStarts(code.size() + 1, false);
-    bool flowEnded = false;
-    bool sawIndirectJump = false;
-    std::size_t lastIndirectJump = 0;
-    for (std::size_t position = 0; position < code.size();) {
-        instructionStarts[position] = true;
-        if (flowEnded && sawIndirectJump) {
-            if (const auto found = loadsAt.find(position); found != loadsAt.end()) {
-                for (const auto at : found->second) {
-                    if (at >= lastIndirectJump) continue;
-                    const auto end = TablesEnd(code, position, loads, instructionStarts);
-                    if (end == 0) continue;
-                    const auto aligned = std::min<std::size_t>(code.size(), static_cast<std::size_t>(((codeAddress + end + 15) & ~VirtualAddress{15}) - codeAddress));
-                    const auto checkedTo = std::max(aligned, std::min(code.size(), unwindEnd));
-                    const bool toRangeEnd = OnlyPadding(code, end, code.size(), decoder);
-                    if (!toRangeEnd && !OnlyPadding(code, end, checkedTo, decoder)) continue;
-                    if (tableEnd) *tableEnd = toRangeEnd ? code.size() : checkedTo;
-                    return position;
-                }
-            }
-        }
-        Codegen::DecodedInstructionInfo info;
-        try {
-            info = decoder.DecodeInstruction(code.data() + position, code.size() - position);
-        } catch (const Codegen::CodegenException&) {
-            break;
-        }
-        if (info.Length == 0 || info.Length > code.size() - position) break;
-        const auto next = position + info.Length;
-        if (info.HasRipRelativeDisp && !info.IsTwoByteOpcode && info.OpcodeOffset < info.Length && info.Length >= 4 && code[position + info.OpcodeOffset] == 0x8d) {
-            std::int32_t displacement = 0;
-            std::memcpy(&displacement, code.data() + next - 4, sizeof(displacement));
-            if (displacement > 0 && static_cast<std::uint64_t>(displacement) <= code.size() - next) {
-                const auto target = next + static_cast<std::size_t>(displacement);
-                if (target < code.size()) {
-                    loads.push_back({position, target});
-                    loadsAt[target].push_back(position);
-                }
-            }
-        }
-        if (info.FlowKind == Codegen::ControlFlowKind::IndirectJump) {
-            sawIndirectJump = true;
-            lastIndirectJump = position;
-        }
-        if (!IsNop(code, position, info.Length)) {
-            const bool directJumpOrCall = (info.Length == 5 && (code[position] == 0xe8 || code[position] == 0xe9)) || (info.Length == 2 && code[position] == 0xeb);
-            flowEnded = directJumpOrCall || info.FlowKind == Codegen::ControlFlowKind::Return || info.FlowKind == Codegen::ControlFlowKind::IndirectJump || info.FlowKind == Codegen::ControlFlowKind::Trap;
-        }
-        position = next;
-    }
-    return code.size();
+    TrailingScanWorkspace workspace;
+    return FindTrailingRelativeJumpTableWithWorkspace(code, codeAddress, tableEnd, unwindEnd, workspace, nullptr);
 }
 
 std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8_t> segment, VirtualAddress segmentVAddr, const std::vector<std::pair<VirtualAddress, VirtualAddress>>& functions) {
@@ -323,9 +381,12 @@ std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8
         throw RelinkerException("Text section range exceeds the address space");
     }
     std::vector<RelativeJumpTable> tables;
+    if (segment.empty()) return tables;
     const auto segmentEnd = segmentVAddr + segment.size();
     const Codegen::X64InstructionDecoder decoder;
-    std::set<VirtualAddress> branchTargets;
+    const std::size_t bitWords = (segment.size() + 63) / 64;
+    std::vector<std::uint64_t> branchTargetBits(bitWords, 0);
+    std::vector<VirtualAddress> pendingTargets;
     for (const auto& [funcBegin, funcEnd] : functions) {
         if (funcBegin < segmentVAddr || funcBegin >= segmentEnd || funcEnd <= funcBegin) continue;
         const auto inspectFuncEnd = std::min(funcEnd, segmentEnd);
@@ -343,8 +404,10 @@ std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8
                 if ((info.BranchDisp >= 0 || next >= static_cast<std::uint64_t>(-info.BranchDisp))
                     && (info.BranchDisp <= 0 || std::numeric_limits<VirtualAddress>::max() - next >= static_cast<std::uint64_t>(info.BranchDisp))) {
                     const auto target = next + static_cast<VirtualAddress>(info.BranchDisp);
-                    if (target >= segmentVAddr && target < segmentEnd)
-                        branchTargets.insert(target);
+                    if (target >= segmentVAddr && target < segmentEnd) {
+                        if (SetBit(branchTargetBits, static_cast<std::size_t>(target - segmentVAddr)))
+                            pendingTargets.push_back(target);
+                    }
                 }
             }
             pos += info.Length;
@@ -360,20 +423,20 @@ std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8
         else
             mergedFunctions.emplace_back(range);
     }
-    std::vector<VirtualAddress> pendingTargets(branchTargets.begin(), branchTargets.end());
-    std::set<VirtualAddress> exploredGaps;
-    std::vector<bool> decoded(segment.size(), false);
+    std::vector<std::uint64_t> exploredGapBits(bitWords, 0);
+    std::vector<std::uint64_t> decodedBits(bitWords, 0);
     while (!pendingTargets.empty()) {
         const auto current = pendingTargets.back();
         pendingTargets.pop_back();
         if (current < segmentVAddr || current >= segmentEnd) continue;
+        const auto currentOffset = static_cast<std::size_t>(current - segmentVAddr);
         const auto after = std::upper_bound(mergedFunctions.begin(), mergedFunctions.end(), current,
             [](VirtualAddress value, const auto& range) { return value < range.first; });
         const bool inKnownFunction = after != mergedFunctions.begin() && current < std::prev(after)->second;
-        if (inKnownFunction || !exploredGaps.insert(current).second) continue;
-        auto pos = static_cast<std::size_t>(current - segmentVAddr);
-        while (pos < segment.size() && !decoded[pos]) {
-            decoded[pos] = true;
+        if (inKnownFunction || !SetBit(exploredGapBits, currentOffset)) continue;
+        auto pos = currentOffset;
+        while (pos < segment.size() && !TestBit(decodedBits, pos)) {
+            SetBit(decodedBits, pos);
             Codegen::DecodedInstructionInfo info;
             try {
                 info = decoder.DecodeInstruction(segment.data() + pos, segment.size() - pos);
@@ -387,7 +450,8 @@ std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8
                     && (info.BranchDisp <= 0 || std::numeric_limits<VirtualAddress>::max() - next >= static_cast<std::uint64_t>(info.BranchDisp))) {
                     const auto target = next + static_cast<VirtualAddress>(info.BranchDisp);
                     if (target >= segmentVAddr && target < segmentEnd) {
-                        if (branchTargets.insert(target).second) pendingTargets.push_back(target);
+                        if (SetBit(branchTargetBits, static_cast<std::size_t>(target - segmentVAddr)))
+                            pendingTargets.push_back(target);
                     }
                 }
             }
@@ -395,6 +459,7 @@ std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8
             pos += info.Length;
         }
     }
+    TrailingScanWorkspace workspace;
     for (std::size_t index = 0; index < functions.size(); ++index) {
         const auto [begin, end] = functions[index];
         if (begin < segmentVAddr || begin >= segmentEnd || end <= begin) continue;
@@ -402,45 +467,19 @@ std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8
         if (index + 1 < functions.size() && functions[index + 1].first > inspectEnd && functions[index + 1].first - inspectEnd <= MaxTableGapAfterFunction)
             inspectEnd = std::min(functions[index + 1].first, segmentEnd);
         const auto code = segment.subspan(begin - segmentVAddr, inspectEnd - begin);
+        if (std::memchr(code.data(), 0x8d, code.size()) == nullptr) continue;
         std::size_t tableEnd = code.size();
-        if (const auto tail = FindTrailingRelativeJumpTable(code, begin, &tableEnd, std::min(end, segmentEnd) - begin); tail != 0 && tail < code.size()) {
+        EmbeddedScanState embeddedState;
+        const std::size_t funcLen = std::min(end, segmentEnd) - begin;
+        if (const auto tail = FindTrailingRelativeJumpTableWithWorkspace(code, begin, &tableEnd, funcLen, workspace, inspectEnd > end ? &embeddedState : nullptr); tail != 0 && tail < code.size()) {
             tables.push_back({begin, begin + tail, begin + tableEnd});
             continue;
         }
-        if (inspectEnd <= end) continue;
-        const auto funcCode = segment.subspan(begin - segmentVAddr, end - begin);
-        std::optional<VirtualAddress> candidateTable;
-        bool sawIndirectJump = false;
-        for (std::size_t pos = 0; pos < funcCode.size();) {
-            Codegen::DecodedInstructionInfo info;
-            try {
-                info = decoder.DecodeInstruction(funcCode.data() + pos, funcCode.size() - pos);
-            } catch (const Codegen::CodegenException&) {
-                break;
-            }
-            if (info.Length == 0 || info.Length > funcCode.size() - pos) break;
-            if (info.FlowKind == Codegen::ControlFlowKind::IndirectJump) sawIndirectJump = true;
-            const auto next = pos + info.Length;
-            if (info.HasRipRelativeDisp && !info.IsTwoByteOpcode && info.OpcodeOffset < info.Length && info.Length >= 4 && funcCode[pos + info.OpcodeOffset] == 0x8d) {
-                std::int32_t displacement = 0;
-                std::memcpy(&displacement, funcCode.data() + next - 4, sizeof(displacement));
-                const auto base = begin + next;
-                if ((displacement >= 0 || base >= static_cast<std::uint64_t>(-static_cast<std::int64_t>(displacement)))
-                    && (displacement <= 0 || std::numeric_limits<VirtualAddress>::max() - base >= static_cast<std::uint64_t>(displacement))) {
-                    const auto target = base + static_cast<VirtualAddress>(static_cast<std::int64_t>(displacement));
-                    if (target >= end && target < inspectEnd) {
-                        candidateTable = candidateTable ? std::min(*candidateTable, target) : target;
-                    }
-                }
-            }
-            pos = next;
-        }
-        if (sawIndirectJump || !candidateTable) continue;
-        const auto tableVAddr = *candidateTable;
+        if (inspectEnd <= end || embeddedState.SawIndirectJumpInFunc || !embeddedState.CandidateTable) continue;
+        const auto tableVAddr = *embeddedState.CandidateTable;
         const auto paddingCode = segment.subspan(end - segmentVAddr, tableVAddr - end);
         if (!OnlyPadding(paddingCode, 0, paddingCode.size(), decoder)) continue;
-        const auto it = branchTargets.lower_bound(tableVAddr);
-        if (it != branchTargets.end() && *it < inspectEnd) continue;
+        if (AnyBitInRange(branchTargetBits, static_cast<std::size_t>(tableVAddr - segmentVAddr), static_cast<std::size_t>(inspectEnd - segmentVAddr))) continue;
         const auto tableCode = segment.subspan(tableVAddr - segmentVAddr, inspectEnd - tableVAddr);
         const auto tableSize = FindEmbeddedDataTableEnd(tableCode, tableVAddr, segmentVAddr, segmentEnd, decoder);
         if (tableSize == 0) continue;
