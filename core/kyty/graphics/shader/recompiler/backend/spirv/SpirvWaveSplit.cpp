@@ -1483,10 +1483,13 @@ private:
 		for (uint32_t member = 0; member < group_count; member++) {
 			const auto     j        = group[member];
 			const auto&    inst     = m_insts[j];
-			const uint32_t job_slot = static_cast<uint32_t>(m_jobs.size());
-			m_job_index[j]          = job_slot;
-			job_slots[member]       = job_slot;
-			m_jobs.emplace_back();
+			uint32_t job_slot = m_job_index[j];
+			if (job_slot == None) {
+				job_slot       = static_cast<uint32_t>(m_jobs.size());
+				m_job_index[j] = job_slot;
+				m_jobs.emplace_back();
+			}
+			job_slots[member] = job_slot;
 			m_jobs[job_slot].inst = j;
 			if (IsBallotOp(inst.op)) {
 				const auto mask = Value(spv::OpGroupNonUniformBallot, m_uvec4, {m_scope, Word(inst, 1)});
@@ -1533,7 +1536,8 @@ private:
 				}
 				continue;
 			}
-			m_jobs[job_slots[member]].loaded = load(member, sources[member]);
+			const auto loaded = load(member, sources[member]);
+			if (m_jobs[job_slots[member]].loaded == None) m_jobs[job_slots[member]].loaded = loaded;
 		}
 		Emit(spv::OpStore, {m_slot, U32(spv::OpBitwiseXor, {slot, Const(1)})});
 	}
