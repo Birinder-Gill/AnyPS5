@@ -86,6 +86,7 @@ private:
 	std::chrono::steady_clock::time_point m_suspend_started {};
 	uint32_t m_current_opcode = 0;
 	bool m_compare_counted = false;
+	bool m_rewind_polled = false;
 	struct RegisterRead {
 		std::array<uint32_t, 5> packet;
 		std::vector<uint32_t> words;

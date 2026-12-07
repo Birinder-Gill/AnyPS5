@@ -582,6 +582,7 @@ void TestUrgentCommandsDuringGpuWait(RenderContext& renderer);
 void TestConcurrentOffThreadReadbackQueue(RenderContext& renderer, GraphicContext& graphics);
 void TestCoalescedIdleBufferFlush(RenderContext& renderer, uint64_t base_addr);
 void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr);
+void TestRewindPolling(RenderContext& renderer, uint64_t base_addr);
 
 void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	constexpr uint64_t GuestBytes = 0x40000;
@@ -605,6 +606,7 @@ void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	TestConcurrentOffThreadReadbackQueue(renderer, graphics);
 	TestCoalescedIdleBufferFlush(renderer, base_addr);
 	TestRewindFlushDeferral(renderer, base_addr);
+	TestRewindPolling(renderer, base_addr);
 
 	renderer.GetGpu().WaitForIdle();
 	renderer.ShutdownGpu();
@@ -1083,6 +1085,86 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 		std::memcpy(&val_q0, reinterpret_cast<const void*>(out_q0), sizeof(val_q0));
 		Require(val_q0 == 0x4444ddddu, "rewind defer case 3: blocked IT_REWIND write failed after release");
 	}
+
+void TestRewindPolling(RenderContext& renderer, uint64_t base_addr) {
+	auto&      gpu     = renderer.GetGpu();
+	const auto out_a   = base_addr + 0x18800u;
+	const auto out_b1  = base_addr + 0x19800u;
+	const auto out_b2  = base_addr + 0x19808u;
+	const auto out_q1  = base_addr + 0x1a000u;
+
+	std::vector<uint32_t> cmd_a {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u};
+	AppendWriteData32(cmd_a, out_a, 0xcafe1234u);
+	auto* words_a = reinterpret_cast<uint32_t*>(base_addr + 0x18000u);
+	std::memcpy(words_a, cmd_a.data(), cmd_a.size() * sizeof(uint32_t));
+	std::thread releaser_a([&] {
+		std::this_thread::sleep_for(std::chrono::microseconds(10));
+		std::atomic_ref<uint32_t>(words_a[1]).store(0x80000000u, std::memory_order_release);
+	});
+	ScopeExit join_a {[&] {
+		std::atomic_ref<uint32_t>(words_a[1]).store(0x80000000u, std::memory_order_release);
+		if (releaser_a.joinable()) releaser_a.join();
+	}};
+	gpu.Submit(std::span<const uint32_t>(words_a, cmd_a.size()));
+	releaser_a.join();
+	SettleLabels(renderer);
+	uint32_t val_a = 0;
+	std::memcpy(&val_a, reinterpret_cast<const void*>(out_a), sizeof(val_a));
+	Require(val_a == 0xcafe1234u, "short-released IT_REWIND write did not land");
+
+	std::vector<uint32_t> cmd_b {KYTY_PM4(2, Pm4::IT_REWIND, 0), 0u};
+	AppendWriteData32(cmd_b, out_b1, 0xfeed0001u);
+	const size_t second_control_index = cmd_b.size() + 1u;
+	cmd_b.push_back(KYTY_PM4(2, Pm4::IT_REWIND, 0));
+	cmd_b.push_back(0u);
+	AppendWriteData32(cmd_b, out_b2, 0xbeef5678u);
+	auto* words_b = reinterpret_cast<uint32_t*>(base_addr + 0x19000u);
+	std::memcpy(words_b, cmd_b.data(), cmd_b.size() * sizeof(uint32_t));
+	std::thread releaser_b2;
+	ScopeExit release_b {[&] {
+		std::atomic_ref<uint32_t>(words_b[1]).store(0x80000000u, std::memory_order_release);
+		std::atomic_ref<uint32_t>(words_b[second_control_index]).store(0x80000000u, std::memory_order_release);
+		if (releaser_b2.joinable()) releaser_b2.join();
+		gpu.WaitForIdle();
+	}};
+
+	gpu.Submit(std::span<const uint32_t>(words_b, cmd_b.size()));
+	for (uint32_t step = 0; step < 3u; ++step) {
+		const auto slot = out_q1 + step * sizeof(uint32_t);
+		const auto expected = 0x13572460u + step;
+		std::vector<uint32_t> cmd_q1;
+		AppendWriteData32(cmd_q1, slot, expected);
+		gpu.SubmitCompute(0x20, cmd_q1);
+		const bool q1_done = WaitUntil([&] {
+			gpu.SendCommandSync([&] {
+				auto& scheduler = renderer.GetCommandScheduler();
+				scheduler.Wait(scheduler.CurrentTick());
+				scheduler.DrainPriorityOperations();
+			});
+			uint32_t val_q1 = 0;
+			std::memcpy(&val_q1, reinterpret_cast<const void*>(slot), sizeof(val_q1));
+			return val_q1 == expected;
+		}, 5000);
+		Require(q1_done, "compute queue stalled across blocked IT_REWIND retries");
+	}
+
+	std::atomic_ref<uint32_t>(words_b[1]).store(0x80000000u, std::memory_order_release);
+	const bool first_done = WaitUntil([&] {
+		uint32_t val_b1 = 0;
+		std::memcpy(&val_b1, reinterpret_cast<const void*>(out_b1), sizeof(val_b1));
+		return val_b1 == 0xfeed0001u;
+	}, 5000);
+	Require(first_done, "first IT_REWIND trailing write did not complete after release");
+
+	releaser_b2 = std::thread([&] {
+		std::this_thread::sleep_for(std::chrono::microseconds(10));
+		std::atomic_ref<uint32_t>(words_b[second_control_index]).store(0x80000000u, std::memory_order_release);
+	});
+	SettleLabels(renderer);
+	releaser_b2.join();
+	uint32_t val_b2 = 0;
+	std::memcpy(&val_b2, reinterpret_cast<const void*>(out_b2), sizeof(val_b2));
+	Require(val_b2 == 0xbeef5678u, "second IT_REWIND in submission did not complete after release");
 }
 
 }
