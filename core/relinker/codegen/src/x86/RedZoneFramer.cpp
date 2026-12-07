@@ -526,12 +526,48 @@ struct ExitSite {
     Copied Trail;
 };
 
+void markRangeBits(std::vector<std::uint64_t>& bits, const std::size_t begin, const std::size_t end, const std::size_t limit) {
+    const auto hi = std::min(end, limit);
+    if (begin >= hi) return;
+    const auto firstWord = begin >> 6;
+    const auto lastWord = (hi - 1) >> 6;
+    const auto headMask = ~std::uint64_t{0} << (begin & 63);
+    const auto tailShift = hi & 63;
+    const auto tailMask = tailShift == 0 ? ~std::uint64_t{0} : (std::uint64_t{1} << tailShift) - 1;
+    if (firstWord == lastWord) {
+        bits[firstWord] |= headMask & tailMask;
+        return;
+    }
+    bits[firstWord] |= headMask;
+    for (auto w = firstWord + 1; w < lastWord; ++w) bits[w] = ~std::uint64_t{0};
+    bits[lastWord] |= tailMask;
+}
+
+bool anyBitInRange(const std::vector<std::uint64_t>& bits, const std::size_t begin, const std::size_t end, const std::size_t limit) {
+    const auto hi = std::min(end, limit);
+    if (begin >= hi) return false;
+    const auto firstWord = begin >> 6;
+    const auto lastWord = (hi - 1) >> 6;
+    const auto headMask = ~std::uint64_t{0} << (begin & 63);
+    const auto tailShift = hi & 63;
+    const auto tailMask = tailShift == 0 ? ~std::uint64_t{0} : (std::uint64_t{1} << tailShift) - 1;
+    if (firstWord == lastWord) return (bits[firstWord] & headMask & tailMask) != 0;
+    if ((bits[firstWord] & headMask) != 0) return true;
+    for (auto w = firstWord + 1; w < lastWord; ++w)
+        if (bits[w] != 0) return true;
+    return (bits[lastWord] & tailMask) != 0;
+}
+
+std::optional<std::size_t> findInsnIndex(const std::vector<Insn>& body, const std::size_t offset) {
+    const auto it = std::lower_bound(body.begin(), body.end(), offset, [](const Insn& insn, const std::size_t target) { return insn.Offset < target; });
+    if (it == body.end() || it->Offset != offset) return std::nullopt;
+    return static_cast<std::size_t>(it - body.begin());
+}
+
 std::optional<std::vector<RedZoneFunction>> liveRedZoneSpans(const std::uint8_t* seg, const std::vector<Insn>& body, const std::uint64_t base, const std::size_t limit) {
     if (body.empty()) return std::nullopt;
     const auto begin = static_cast<std::int64_t>(body.front().Offset);
     const auto end = static_cast<std::int64_t>(body.back().Offset + body.back().Length);
-    std::map<std::int64_t, std::size_t> indexOf;
-    for (std::size_t k = 0; k < body.size(); ++k) indexOf.emplace(static_cast<std::int64_t>(body[k].Offset), k);
     std::vector<std::vector<std::size_t>> predecessors(body.size());
     std::vector<bool> live(body.size(), false);
     std::vector<std::size_t> work;
@@ -560,9 +596,9 @@ std::optional<std::vector<RedZoneFunction>> liveRedZoneSpans(const std::uint8_t*
             const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
             if (target < begin || target >= end) leaves = true;
             else {
-                const auto found = indexOf.find(target);
-                if (found == indexOf.end()) return std::nullopt;
-                predecessors[found->second].push_back(k);
+                const auto found = findInsnIndex(body, static_cast<std::size_t>(target));
+                if (!found) return std::nullopt;
+                predecessors[*found].push_back(k);
             }
         }
         if (leaves) mark(k);
@@ -609,51 +645,96 @@ void frameSegment(
     for (const auto& function : functions) functionBegins.push_back(function.Begin);
     std::sort(functionBegins.begin(), functionBegins.end());
 
-    std::set<std::size_t> targets;
+    std::vector<std::uint64_t> targetBits((segSize + 63) / 64, 0);
+    const auto markTarget = [&](const std::size_t offset) {
+        if (offset < segSize) targetBits[offset >> 6] |= (std::uint64_t{1} << (offset & 63));
+    };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> edges;
     for (const auto& match : scanner->ScanCodeSection(seg, 0, seg.size())) {
         const auto info = decoder.DecodeInstruction(seg.data() + match.Offset, match.Length);
         if (!info.HasBranchTarget || info.HasRipRelativeDisp || info.FlowKind == ControlFlowKind::Call) continue;
         const auto target = static_cast<std::int64_t>(match.Offset + match.Length) + info.BranchDisp;
         if (target >= 0 && static_cast<std::size_t>(target) < seg.size()) {
-            targets.insert(static_cast<std::size_t>(target));
+            markTarget(static_cast<std::size_t>(target));
             edges.emplace_back(static_cast<std::uint32_t>(target), static_cast<std::uint32_t>(match.Offset));
         }
     }
     std::sort(edges.begin(), edges.end());
-    std::vector<std::pair<std::size_t, std::size_t>> taken;
-    for (const auto& site : existing) {
+    struct ExistingTaken {
+        std::size_t Begin;
+        std::size_t End;
+        std::size_t SiteIndex;
+    };
+    std::vector<std::uint64_t> takenBits((segSize + 63) / 64, 0);
+    std::vector<std::uint64_t> newTakenBits((segSize + 63) / 64, 0);
+    std::vector<std::pair<std::size_t, std::size_t>> extraTaken;
+    std::vector<ExistingTaken> existingTaken;
+    for (std::size_t index = 0; index < existing.size(); ++index) {
+        const auto& site = existing[index];
         if (site.Address < ph.MappedAddress || site.Address >= ph.MappedAddress + segSize) continue;
         const auto at = static_cast<std::size_t>(site.Address - ph.MappedAddress);
-        taken.emplace_back(at, at + site.Length);
+        const auto end = at + site.Length;
+        existingTaken.push_back({at, end, index});
+        markRangeBits(takenBits, at, end, segSize);
+        if (end > segSize) extraTaken.emplace_back(at, end);
     }
+    std::sort(existingTaken.begin(), existingTaken.end(), [](const ExistingTaken& a, const ExistingTaken& b) {
+        if (a.Begin != b.Begin) return a.Begin < b.Begin;
+        if (a.End != b.End) return a.End < b.End;
+        return a.SiteIndex < b.SiteIndex;
+    });
+    std::vector<std::size_t> existingPrefixMaxEnd(existingTaken.size(), 0);
+    for (std::size_t i = 0; i < existingTaken.size(); ++i)
+        existingPrefixMaxEnd[i] = std::max(existingTaken[i].End, i == 0 ? 0 : existingPrefixMaxEnd[i - 1]);
+    const auto recordTaken = [&](const std::size_t begin, const std::size_t end) {
+        markRangeBits(takenBits, begin, end, segSize);
+        markRangeBits(newTakenBits, begin, end, segSize);
+        if (end > segSize) extraTaken.emplace_back(begin, end);
+    };
     const auto overlapsExisting = [&](const std::size_t begin, const std::size_t end) {
-        return std::any_of(taken.begin(), taken.end(), [&](const auto& range) { return begin < range.second && range.first < end; });
+        if (anyBitInRange(takenBits, begin, end, segSize)) return true;
+        return !extraTaken.empty() && std::any_of(extraTaken.begin(), extraTaken.end(), [&](const auto& range) { return begin < range.second && range.first < end; });
     };
     struct SwallowedAt {
         std::size_t Site;
         std::size_t BodyOffset;
     };
     const auto swallowedByExisting = [&](const std::size_t begin, const std::size_t end) -> std::optional<SwallowedAt> {
-        for (std::size_t index = 0; index < existing.size(); ++index) {
+        if (anyBitInRange(newTakenBits, begin, end, segSize)) return std::nullopt;
+        const auto bound = std::lower_bound(existingTaken.begin(), existingTaken.end(), end, [](const ExistingTaken& range, const std::size_t value) { return range.Begin < value; });
+        const auto count = static_cast<std::size_t>(bound - existingTaken.begin());
+        std::size_t first = 0;
+        std::size_t last = 0;
+        bool hasRange = false;
+        std::vector<std::size_t> matchingIndices;
+        for (std::size_t i = count; i > 0 && existingPrefixMaxEnd[i - 1] > begin; --i) {
+            const auto& candidate = existingTaken[i - 1];
+            if (candidate.End <= begin) continue;
+            if (!hasRange) {
+                first = candidate.Begin;
+                last = candidate.End;
+                hasRange = true;
+            } else if (candidate.Begin != first || candidate.End != last) {
+                return std::nullopt;
+            }
+            matchingIndices.push_back(candidate.SiteIndex);
+        }
+        if (!hasRange || begin <= first || end > last) return std::nullopt;
+        if (!extraTaken.empty() && std::any_of(extraTaken.begin(), extraTaken.end(), [&](const auto& range) { return begin < range.second && range.first < end && !(range.first == first && range.second == last); })) return std::nullopt;
+        std::sort(matchingIndices.begin(), matchingIndices.end());
+        for (const auto index : matchingIndices) {
             const auto& site = existing[index];
-            if (site.Address < ph.MappedAddress || site.Address >= ph.MappedAddress + segSize) continue;
-            const auto first = static_cast<std::size_t>(site.Address - ph.MappedAddress);
-            const auto last = first + site.Length;
-            if (begin >= last || first >= end) continue;
-            if (begin <= first || end > last) return std::nullopt;
-            if (std::any_of(taken.begin(), taken.end(), [&](const auto& range) { return begin < range.second && range.first < end && !(range.first == first && range.second == last); })) return std::nullopt;
-            if (site.JoinBack != 0 || site.Length < kJumpBytes || site.OriginalBytes.size() != site.Length || site.Body.size() < kJumpBytes || site.ReturnBranchOffset > site.Body.size() - kJumpBytes || site.Body[site.ReturnBranchOffset] != kJumpBack[0]) return std::nullopt;
+            if (site.JoinBack != 0 || site.Length < kJumpBytes || site.OriginalBytes.size() != site.Length || site.Body.size() < kJumpBytes || site.ReturnBranchOffset > site.Body.size() - kJumpBytes || site.Body[site.ReturnBranchOffset] != kJumpBack[0]) continue;
             const auto tail = last - begin;
-            if (site.ReturnBranchOffset < tail || !std::equal(seg.begin() + static_cast<std::ptrdiff_t>(begin), seg.begin() + static_cast<std::ptrdiff_t>(last), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset - tail))) return std::nullopt;
-            if (!std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), seg.begin() + static_cast<std::ptrdiff_t>(first))) return std::nullopt;
+            if (site.ReturnBranchOffset < tail || !std::equal(seg.begin() + static_cast<std::ptrdiff_t>(begin), seg.begin() + static_cast<std::ptrdiff_t>(last), site.Body.begin() + static_cast<std::ptrdiff_t>(site.ReturnBranchOffset - tail))) continue;
+            if (!std::equal(site.OriginalBytes.begin(), site.OriginalBytes.end(), seg.begin() + static_cast<std::ptrdiff_t>(first))) continue;
             return SwallowedAt{index, site.ReturnBranchOffset - tail};
         }
         return std::nullopt;
     };
     const auto targetInside = [&](const std::size_t begin, const std::size_t end) {
-        const auto hit = targets.upper_bound(begin);
-        return hit != targets.end() && *hit < end;
+        if (begin >= end || end - begin <= 1) return false;
+        return anyBitInRange(targetBits, begin + 1, end, segSize);
     };
     const auto readGuest32 = [&](const std::uint64_t address) -> std::optional<std::int32_t> {
         const auto read = [&](const Domain::ProgramHeader& segment) -> std::optional<std::int32_t> {
@@ -679,6 +760,8 @@ void frameSegment(
         --span;
         return address == span->first || address >= span->second;
     };
+    std::vector<Insn> body;
+    std::vector<std::uint8_t> code;
     for (const auto& function : functions) {
         if (function.Begin < ph.MappedAddress || function.End <= function.Begin || function.End - ph.MappedAddress > segSize) continue;
         const auto start = static_cast<std::size_t>(function.Begin - ph.MappedAddress);
@@ -686,7 +769,7 @@ void frameSegment(
         const auto nextSpan = std::upper_bound(functionBegins.begin(), functionBegins.end(), function.Begin);
         const auto nextLimit = nextSpan == functionBegins.end() ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(*nextSpan - ph.MappedAddress);
         ++report.Functions;
-        std::vector<Insn> body;
+        body.clear();
         bool decoded = false;
         const auto skip = [&](const char* reason, const char* first = nullptr) {
             ++report.Skipped[reason];
@@ -696,7 +779,7 @@ void frameSegment(
         };
 
         const auto codeEnd = std::min<std::size_t>(segSize, limit + 15);
-        std::vector<std::uint8_t> code(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(codeEnd));
+        code.assign(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(codeEnd));
         code.resize(code.size() + 15, 0xcc);
         bool invalid = false;
         for (const auto& match : scanner->ScanCodeSection(code, 0, code.size())) {
@@ -722,8 +805,6 @@ void frameSegment(
         if (invalid || body.size() < 3) continue;
         decoded = true;
         const auto at = [&](const std::size_t k) { return seg.data() + body[k].Offset; };
-        std::map<std::size_t, std::size_t> indexOf;
-        for (std::size_t k = 0; k < body.size(); ++k) indexOf[body[k].Offset] = k;
         std::map<std::size_t, std::vector<std::size_t>> tables;
         const auto bodyEnd = static_cast<std::int64_t>(body.back().Offset + body.back().Length);
         const auto tableCases = [&](const std::int64_t table, std::set<std::size_t>& cases) {
@@ -733,9 +814,9 @@ void frameSegment(
                 const auto caseOffset = table + *value;
                 if (caseOffset < static_cast<std::int64_t>(start) || caseOffset >= static_cast<std::int64_t>(limit)) break;
                 if (caseOffset >= bodyEnd) return false;
-                const auto found = indexOf.find(static_cast<std::size_t>(caseOffset));
-                if (found == indexOf.end()) break;
-                cases.insert(found->second);
+                const auto found = findInsnIndex(body, static_cast<std::size_t>(caseOffset));
+                if (!found) break;
+                cases.insert(*found);
             }
             return true;
         };
@@ -755,7 +836,7 @@ void frameSegment(
             else for (const auto table : leaTables) complete = tableCases(table, found) && complete;
             const std::vector<std::size_t> cases(found.begin(), found.end());
             if (!complete || cases.empty()) continue;
-            for (const auto c : cases) targets.insert(body[c].Offset);
+            for (const auto c : cases) markTarget(body[c].Offset);
             tables.emplace(k, std::move(cases));
         }
         const auto enteredFromOutside = [&](const std::size_t begin, const std::size_t end) {
@@ -772,9 +853,7 @@ void frameSegment(
             if (enteredFromOutside(start + 1, start + kJumpBytes)) return "branch from outside into the start of a relocated leaf";
             const auto inside = [&](const std::int64_t target) -> std::optional<std::size_t> {
                 if (target < static_cast<std::int64_t>(start) || target >= bodyEnd) return std::nullopt;
-                const auto found = indexOf.find(static_cast<std::size_t>(target));
-                if (found == indexOf.end()) return std::nullopt;
-                return found->second;
+                return findInsnIndex(body, static_cast<std::size_t>(target));
             };
             std::set<std::size_t> dispatches;
             std::set<std::size_t> cases;
@@ -1039,7 +1118,7 @@ void frameSegment(
             for (const auto& rip : out.Rips) site.Relocations.push_back({rip.Offset, rip.End, rip.Target - static_cast<std::int64_t>(start), rip.AddressSize32});
             out.Bytes.insert(out.Bytes.end(), std::begin(kJumpBack), std::end(kJumpBack));
             site.Body = std::move(out.Bytes);
-            taken.emplace_back(start, start + kJumpBytes);
+            recordTaken(start, start + kJumpBytes);
             const auto main = sites.size();
             sites.push_back(std::move(site));
             for (std::size_t index = 0; index < pads.size(); ++index) {
@@ -1050,8 +1129,8 @@ void frameSegment(
                 pad.OriginalBytes.assign(seg.begin() + static_cast<std::ptrdiff_t>(pads[index]), seg.begin() + static_cast<std::ptrdiff_t>(pads[index] + kJumpBytes));
                 pad.ReturnBranchOffset = 0;
                 pad.JoinBack = sites.size() - main;
-                pad.JoinOffset = labelAt[indexOf.at(pads[index])];
-                taken.emplace_back(pads[index], pads[index] + kJumpBytes);
+                pad.JoinOffset = labelAt[*findInsnIndex(body, pads[index])];
+                recordTaken(pads[index], pads[index] + kJumpBytes);
                 sites.push_back(std::move(pad));
             }
             ++report.Relocated;
@@ -1242,11 +1321,11 @@ void frameSegment(
                 if (insn.Info.FlowKind != ControlFlowKind::Call || !insn.Info.HasBranchTarget || insn.Info.HasRipRelativeDisp) continue;
                 const auto target = static_cast<std::int64_t>(insn.Offset + insn.Length) + insn.Info.BranchDisp;
                 if (target <= static_cast<std::int64_t>(start) || target >= static_cast<std::int64_t>(functionEnd)) continue;
-                const auto found = indexOf.find(static_cast<std::size_t>(target));
-                if (found == indexOf.end() || found->second == 0) continue;
-                const auto prior = body[found->second - 1].Info.FlowKind;
+                const auto found = findInsnIndex(body, static_cast<std::size_t>(target));
+                if (!found || *found == 0) continue;
+                const auto prior = body[*found - 1].Info.FlowKind;
                 if (prior != ControlFlowKind::UnconditionalJump && prior != ControlFlowKind::Return) continue;
-                auto j = found->second;
+                auto j = *found;
                 while (j < body.size() && body[j].Info.FlowKind == ControlFlowKind::Sequential && !memoryUse(at(j), body[j]).UsesRsp && !pushesOrPops(at(j), body[j])) ++j;
                 if (j >= body.size() || body[j].Info.FlowKind != ControlFlowKind::Return || body[j].Length != 1 || at(j)[0] != 0xc3) continue;
                 helperCalls.insert(k);
@@ -1603,7 +1682,7 @@ void frameSegment(
                 for (const auto& rip : code.Rips) site.Relocations.push_back({rip.Offset, rip.End, rip.Target - static_cast<std::int64_t>(begin), rip.AddressSize32});
                 code.Bytes.insert(code.Bytes.end(), std::begin(kJumpBack), std::end(kJumpBack));
                 site.Body = std::move(code.Bytes);
-                taken.emplace_back(begin, end);
+                recordTaken(begin, end);
                 sites.push_back(std::move(site));
             };
             const auto original = [&](const std::size_t begin, const std::size_t end) { return Copied{std::vector<std::uint8_t>(seg.begin() + static_cast<std::ptrdiff_t>(begin), seg.begin() + static_cast<std::ptrdiff_t>(end)), {}}; };
