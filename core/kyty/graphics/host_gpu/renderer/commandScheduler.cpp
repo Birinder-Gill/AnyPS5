@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/frameProfile.h"
 #include "common/profiler.h"
+#include "common/threads.h"
 #include "common/timer.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
@@ -220,8 +221,10 @@ void CommandScheduler::Shutdown() {
 			return;
 		}
 		if (m_operation_state == OperationState::Draining) {
-			m_operation_available.wait(
+			++m_priority_waiters;
+			m_priority_done.wait(
 			    lock.Native(), [this]() KYTY_REQUIRES(m_operation_mutex) { return m_operation_state == OperationState::Closed; });
+			--m_priority_waiters;
 			return;
 		}
 		m_operation_state = OperationState::Draining;
@@ -234,7 +237,7 @@ void CommandScheduler::Shutdown() {
 		m_chunk_queue.Stop();
 		m_recording_thread.join();
 	}
-	PopPendingOperations();
+	PopPendingOperations(true);
 	DrainPriorityOperations();
 #if defined(ANYPS5_KYTY)
 	DrainFlipCompletions();
@@ -255,6 +258,7 @@ void CommandScheduler::Shutdown() {
 		m_operation_state = OperationState::Closed;
 	}
 	m_operation_available.notify_all();
+	m_priority_done.notify_all();
 }
 
 void CommandScheduler::Begin(const HW::Context& registers, const HW::UserConfig& user_config,
@@ -321,7 +325,7 @@ void CommandScheduler::Finish(std::source_location where) {
 		UrgentWaitScope urgent_wait;
 		m_master.Wait(wait_tick);
 	}
-	PopPendingOperations();
+	PopPendingOperations(true);
 }
 
 void CommandScheduler::Wait(uint64_t tick, std::source_location where) {
@@ -337,10 +341,12 @@ void CommandScheduler::Wait(uint64_t tick, std::source_location where) {
 	}
 }
 
-void CommandScheduler::PopPendingOperations() {
+void CommandScheduler::PopPendingOperations(bool wait_priority) {
 	bool refreshed = false;
 	if (const auto front = m_pending_front_tick.load(std::memory_order_acquire);
 	    front == UINT64_MAX) {
+		return;
+	} else if (!wait_priority && m_oldest_priority_tick.load(std::memory_order_acquire) <= front) {
 		return;
 	} else if (!m_master.IsFree(front)) {
 		constexpr uint32_t RefreshInterval = 8;
@@ -363,13 +369,17 @@ void CommandScheduler::PopPendingOperations() {
 			if (m_pending_operations.empty()) {
 				return;
 			}
-			if (!m_master.IsFree(m_pending_operations.front().tick)) {
+			const auto tick = m_pending_operations.front().tick;
+			if (!wait_priority && PriorityPendingThroughLocked(tick)) {
+				return;
+			}
+			if (!m_master.IsFree(tick)) {
 				if (refreshed) {
 					return;
 				}
 				m_master.Refresh();
 				refreshed = true;
-				if (!m_master.IsFree(m_pending_operations.front().tick)) {
+				if (!m_master.IsFree(tick)) {
 					return;
 				}
 			}
@@ -380,7 +390,9 @@ void CommandScheduler::PopPendingOperations() {
 			                               : m_pending_operations.front().tick,
 			                           std::memory_order_release);
 		}
-		WaitPriorityOperations(operation.tick);
+		if (wait_priority) {
+			WaitPriorityOperations(operation.tick);
+		}
 		RunOperation(std::move(operation.callback));
 	}
 }
@@ -624,7 +636,7 @@ void CommandScheduler::WaitGuestWrites(uint64_t address, uint64_t size) {
 	if (fence.tick == CurrentTick()) Flush();
 	if (fence.regular_tick != 0) {
 		Wait(fence.regular_tick);
-		PopPendingOperations();
+		PopPendingOperations(true);
 	}
 	WaitGuestWritesUpTo(address, size, fence.id);
 }
@@ -684,8 +696,10 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation) 
 		operation();
 		return;
 	}
-	m_operation_available.wait(lock.Native(),
-	                           [this]() KYTY_REQUIRES(m_operation_mutex) { return m_operation_state == OperationState::Closed; });
+	++m_priority_waiters;
+	m_priority_done.wait(lock.Native(),
+	                     [this]() KYTY_REQUIRES(m_operation_mutex) { return m_operation_state == OperationState::Closed; });
+	--m_priority_waiters;
 	lock.unlock();
 	operation();
 }
@@ -706,8 +720,10 @@ void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& ope
 		operation();
 		return;
 	}
-	m_operation_available.wait(lock.Native(),
-	                           [this]() KYTY_REQUIRES(m_operation_mutex) { return m_operation_state == OperationState::Closed; });
+	++m_priority_waiters;
+	m_priority_done.wait(lock.Native(),
+	                     [this]() KYTY_REQUIRES(m_operation_mutex) { return m_operation_state == OperationState::Closed; });
+	--m_priority_waiters;
 	lock.unlock();
 	operation();
 }
@@ -717,6 +733,11 @@ void CommandScheduler::UpdateOldestPriorityTick() noexcept {
 	m_oldest_priority_tick.store(
 	    m_priority_active_tick != 0 ? std::min(queued, m_priority_active_tick) : queued,
 	    std::memory_order_release);
+}
+
+bool CommandScheduler::PriorityPendingThroughLocked(uint64_t tick) const noexcept {
+	return (m_priority_active_tick != 0 && m_priority_active_tick <= tick) ||
+	       (!m_priority_operations.empty() && m_priority_operations.front().tick <= tick);
 }
 
 bool CommandScheduler::HasPendingPriorityOperations() {
@@ -732,8 +753,12 @@ bool CommandScheduler::PriorityOperationsPendingThrough(uint64_t tick) {
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	Common::Thread::RaiseCurrentPriority();
+	std::vector<PendingOperation> batch;
+	batch.reserve(16);
 	while (!stop.stop_requested()) {
-		PendingOperation operation;
+		uint64_t batch_tick = 0;
+		batch.clear();
 		{
 			Common::UniqueLock lock(m_operation_mutex);
 			m_operation_available.wait(lock.Native(), [this, &stop]() KYTY_REQUIRES(m_operation_mutex) {
@@ -742,21 +767,54 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 			if (stop.stop_requested()) {
 				return;
 			}
-			operation = std::move(m_priority_operations.front());
-			m_priority_operations.pop();
-			m_priority_active_tick = operation.tick;
+			batch_tick = m_priority_operations.front().tick;
+			while (!m_priority_operations.empty() && m_priority_operations.front().tick == batch_tick) {
+				batch.push_back(std::move(m_priority_operations.front()));
+				m_priority_operations.pop();
+			}
+			m_priority_active_tick = batch_tick;
 			UpdateOldestPriorityTick();
 		}
-		m_master.Wait(operation.tick);
-		if (!stop.stop_requested()) {
-			RunOperation(std::move(operation.callback));
+		for (;;) {
+			if (!m_master.IsFree(batch_tick)) {
+				m_master.Wait(batch_tick);
+			}
+			if (!stop.stop_requested()) {
+				for (auto& operation: batch) {
+					RunOperation(std::move(operation.callback));
+				}
+			}
+			batch.clear();
+			const uint64_t finished_tick = batch_tick;
+			bool           notify        = false;
+			bool           has_next      = false;
+			{
+				Common::ScopedLock lock(m_operation_mutex);
+				if (!stop.stop_requested() && !m_priority_operations.empty() &&
+				    m_master.IsFree(m_priority_operations.front().tick)) {
+					batch_tick = m_priority_operations.front().tick;
+					while (!m_priority_operations.empty() &&
+					       m_priority_operations.front().tick == batch_tick) {
+						batch.push_back(std::move(m_priority_operations.front()));
+						m_priority_operations.pop();
+					}
+					m_priority_active_tick = batch_tick;
+					UpdateOldestPriorityTick();
+					notify   = batch_tick > finished_tick && m_priority_waiters != 0;
+					has_next = true;
+				} else {
+					m_priority_active_tick = 0;
+					UpdateOldestPriorityTick();
+					notify = m_priority_waiters != 0;
+				}
+			}
+			if (notify) {
+				m_priority_done.notify_all();
+			}
+			if (!has_next) {
+				break;
+			}
 		}
-		{
-			Common::ScopedLock lock(m_operation_mutex);
-			m_priority_active_tick = 0;
-			UpdateOldestPriorityTick();
-		}
-		m_operation_available.notify_all();
 	}
 }
 
@@ -765,8 +823,10 @@ void CommandScheduler::DrainPriorityOperations() {
 	if (!HasPendingPriorityOperations()) return;
 	KYTY_FRAME_STAGE(WaitOps);
 	Common::UniqueLock lock(m_operation_mutex);
-	m_operation_available.wait(
+	++m_priority_waiters;
+	m_priority_done.wait(
 	    lock.Native(), [this]() KYTY_REQUIRES(m_operation_mutex) { return m_priority_operations.empty() && m_priority_active_tick == 0; });
+	--m_priority_waiters;
 }
 
 bool CommandScheduler::DrainPriorityOperationsUntil(std::chrono::steady_clock::time_point deadline) {
@@ -774,10 +834,13 @@ bool CommandScheduler::DrainPriorityOperationsUntil(std::chrono::steady_clock::t
 	if (!HasPendingPriorityOperations()) return true;
 	KYTY_FRAME_STAGE(WaitOps);
 	Common::UniqueLock lock(m_operation_mutex);
-	return m_operation_available.wait_until(
+	++m_priority_waiters;
+	const bool done = m_priority_done.wait_until(
 	    lock.Native(), deadline, [this]() KYTY_REQUIRES(m_operation_mutex) {
 		    return m_priority_operations.empty() && m_priority_active_tick == 0;
 	    });
+	--m_priority_waiters;
+	return done;
 }
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
@@ -792,13 +855,12 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 #endif
 	KYTY_FRAME_STAGE(WaitOps);
 	Common::UniqueLock lock(m_operation_mutex);
-	m_operation_available.wait(lock.Native(), [this, tick]() KYTY_REQUIRES(m_operation_mutex) {
-		const bool active_before_or_at =
-		    m_priority_active_tick != 0 && m_priority_active_tick <= tick;
-		const bool queued_before_or_at =
-		    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
-		return !active_before_or_at && !queued_before_or_at;
+	if (!PriorityPendingThroughLocked(tick)) return;
+	++m_priority_waiters;
+	m_priority_done.wait(lock.Native(), [this, tick]() KYTY_REQUIRES(m_operation_mutex) {
+		return !PriorityPendingThroughLocked(tick);
 	});
+	--m_priority_waiters;
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {

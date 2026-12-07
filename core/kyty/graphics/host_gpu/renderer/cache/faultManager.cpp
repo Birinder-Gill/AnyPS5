@@ -215,7 +215,7 @@ bool FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&
 	if (const auto wait_tick = reader.ticks[reader.current]; wait_tick != 0) {
 		KYTY_FRAME_STAGE(Fault);
 		m_scheduler.Wait(wait_tick);
-		m_scheduler.PopPendingOperations();
+		m_scheduler.PopPendingOperations(true);
 	}
 
 	const auto area_size = reader.area_size;

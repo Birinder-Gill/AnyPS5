@@ -866,13 +866,14 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 					Require(pending_inflight.has_value() && pending_inflight->value == Value32 &&
 					            pending_inflight->gpu_ordered,
 					        "in-flight copy-queue Wait did not record GPU-ordered pending label");
-					Require(queue_read.publication->copied.load(std::memory_order_acquire),
-					        "WriteGpuLabel returned before the in-flight publication was copied");
+					Require(queue_read.publication->gpu_copied.load(std::memory_order_acquire),
+					        "WriteGpuLabel returned before the in-flight publication GPU copy finished");
 					Require(queue_read.publication->superseded.load(std::memory_order_acquire),
 					        "WriteGpuLabel did not mark the awaited publication superseded");
 					Require(!BufferCacheTestAccess::HasActiveInFlightPublication(
 					            buffers, inflight_block, inflight_block + sizeof(Value32)),
 					        "superseded publication was still returned as active in-flight");
+					queue_read.publication->copied.wait(false, std::memory_order_acquire);
 					uint32_t backing_before = 0;
 					Require(Libs::LibKernel::Memory::TryReadBacking(inflight_block, &backing_before,
 					                                                sizeof(backing_before)) &&
@@ -905,6 +906,136 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 					failure          = inflight_failure.c_str();
 				}
 				BufferCacheTestAccess::DiscardGpuWrites(buffers, block, Block);
+			}
+		}
+		if (failure == nullptr) {
+			try {
+				scheduler.Finish();
+				{
+					std::binary_semaphore prio_started(0);
+					std::binary_semaphore prio_release(0);
+					std::atomic<bool>     prio_done {false};
+					std::atomic<bool>     regular_done {false};
+					struct PopCleanup {
+						std::binary_semaphore& release;
+						std::atomic<bool>      released {false};
+						std::thread            unblocker;
+						~PopCleanup() {
+							if (!released.exchange(true, std::memory_order_acq_rel)) {
+								release.release();
+							}
+							if (unblocker.joinable()) unblocker.join();
+						}
+					} pop_cleanup {prio_release};
+
+					const auto pop_tick = scheduler.CurrentTick();
+					scheduler.DeferHostOperation(
+					    [&] {
+						    prio_started.release();
+						    prio_release.acquire();
+						    prio_done.store(true, std::memory_order_release);
+					    },
+					    true);
+					scheduler.DeferHostOperation(
+					    [&] { regular_done.store(true, std::memory_order_release); }, false);
+					scheduler.Flush();
+					scheduler.Wait(pop_tick);
+					prio_started.acquire();
+
+					scheduler.PopPendingOperations();
+					Require(!prio_done.load(std::memory_order_acquire),
+					        "PopPendingOperations(false) blocked until the active priority operation completed");
+					Require(!regular_done.load(std::memory_order_acquire),
+					        "PopPendingOperations(false) ran a regular operation ahead of an active priority operation");
+
+					pop_cleanup.unblocker = std::thread([&] {
+						std::this_thread::sleep_for(std::chrono::milliseconds(10));
+						if (!pop_cleanup.released.exchange(true, std::memory_order_acq_rel)) {
+							prio_release.release();
+						}
+					});
+					scheduler.PopPendingOperations(true);
+					if (pop_cleanup.unblocker.joinable()) pop_cleanup.unblocker.join();
+					Require(prio_done.load(std::memory_order_acquire) &&
+					            regular_done.load(std::memory_order_acquire),
+					        "PopPendingOperations(true) did not wait for the priority op and drain regular ops");
+				}
+				{
+					std::vector<uint32_t> order;
+					order.reserve(4);
+					const auto batch_tick = scheduler.CurrentTick();
+					for (uint32_t i = 1; i <= 4; ++i) {
+						scheduler.DeferHostOperation([&order, i] { order.push_back(i); }, true);
+					}
+					scheduler.Flush();
+					scheduler.WaitPriorityOperations(batch_tick);
+					Require(order.size() == 4 && order[0] == 1 && order[1] == 2 && order[2] == 3 &&
+					            order[3] == 4,
+					        "PriorityOperationsThread did not execute same-tick priority ops in FIFO order");
+				}
+				{
+					std::binary_semaphore t1_started(0);
+					std::binary_semaphore t1_release(0);
+					std::binary_semaphore t2_release(0);
+					std::atomic<bool>     t1_done {false};
+					std::atomic<bool>     t2_done {false};
+					struct CrossTickCleanup {
+						std::binary_semaphore& r1;
+						std::binary_semaphore& r2;
+						std::atomic<bool>      released1 {false};
+						std::atomic<bool>      released2 {false};
+						std::thread            t1_unblocker;
+						~CrossTickCleanup() {
+							if (!released1.exchange(true, std::memory_order_acq_rel)) r1.release();
+							if (!released2.exchange(true, std::memory_order_acq_rel)) r2.release();
+							if (t1_unblocker.joinable()) t1_unblocker.join();
+						}
+					} cross_cleanup {t1_release, t2_release};
+
+					const auto t1 = scheduler.CurrentTick();
+					scheduler.DeferHostOperation(
+					    [&] {
+						    t1_started.release();
+						    t1_release.acquire();
+						    t1_done.store(true, std::memory_order_release);
+					    },
+					    true);
+					scheduler.Flush();
+					const auto t2 = scheduler.CurrentTick();
+					Require(t2 > t1, "Flush did not advance scheduler tick between T1 and T2");
+					scheduler.DeferHostOperation(
+					    [&] {
+						    t2_release.acquire();
+						    t2_done.store(true, std::memory_order_release);
+					    },
+					    true);
+					scheduler.Flush();
+					scheduler.Wait(t2);
+					t1_started.acquire();
+
+					cross_cleanup.t1_unblocker = std::thread([&] {
+						std::this_thread::sleep_for(std::chrono::milliseconds(10));
+						if (!cross_cleanup.released1.exchange(true, std::memory_order_acq_rel)) {
+							t1_release.release();
+						}
+					});
+					scheduler.WaitPriorityOperations(t1);
+					if (cross_cleanup.t1_unblocker.joinable()) cross_cleanup.t1_unblocker.join();
+					Require(t1_done.load(std::memory_order_acquire),
+					        "WaitPriorityOperations(T1) returned before T1 completed");
+					Require(!t2_done.load(std::memory_order_acquire),
+					        "T2 priority operation completed before its gate was released");
+
+					if (!cross_cleanup.released2.exchange(true, std::memory_order_acq_rel)) {
+						t2_release.release();
+					}
+					scheduler.WaitPriorityOperations(t2);
+					Require(t2_done.load(std::memory_order_acquire),
+					        "WaitPriorityOperations(T2) did not complete after releasing T2");
+				}
+			} catch (const std::exception& error) {
+				inflight_failure = error.what();
+				failure          = inflight_failure.c_str();
 			}
 		}
 		scheduler.Finish();

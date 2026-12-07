@@ -1526,6 +1526,8 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkWaitForFences", "readback", read.needed);
 		EXIT("BufferCache: readback queue wait failed\n");
 	}
+	read.publication->gpu_copied.store(true, std::memory_order_release);
+	read.publication->gpu_copied.notify_all();
 	const auto ready = trace ? SteadyNs() : 0;
 	m_scheduler.WaitPriorityOperations(read.needed);
 	if (trace) {
@@ -3161,7 +3163,7 @@ bool BufferCache::WriteGpuLabel(uint64_t address, const void* data, uint64_t siz
 	}
 	if (!publications.empty()) {
 		for (const auto& publication: publications) {
-			publication->copied.wait(false, std::memory_order_acquire);
+			publication->gpu_copied.wait(false, std::memory_order_acquire);
 		}
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		for (const auto& publication: publications) {
