@@ -23,6 +23,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -451,12 +452,17 @@ private:
 	struct GuestReadPage {
 		uint64_t page = 0;
 		uint64_t read = 0;
+		uint32_t hits = 0;
 	};
 	static constexpr size_t   MaxGuestReadPages     = 512;
 	static constexpr uint64_t GuestReadPageLifetime = 16384;
-	std::vector<GuestReadPage> m_guest_read_pages;
-	uint64_t                   m_guest_reads = 0;
-	void                       NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end);
+	std::vector<GuestReadPage>   m_guest_read_pages;
+	std::unordered_set<uint64_t> m_hot_read_pages;
+	std::vector<uint64_t>        m_pending_proactive_pages;
+	uint64_t                     m_guest_reads = 0;
+	void                         NoteGuestReadPages(uint64_t pages_begin, uint64_t pages_end);
+	void                         NoteProactiveWrite(uint64_t vaddr, uint64_t size);
+	void                         RecordProactiveFeedback();
 	void FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size);
 	void WaitReadbackQueueCopies();
 	void DrainHostCopies();
@@ -481,6 +487,9 @@ private:
 		NoteHeapTransfer(vaddr, size, writer);
 		if (m_pending_writes.empty() || m_pending_writes.back() != std::pair {vaddr, size}) {
 			m_pending_writes.emplace_back(vaddr, size);
+		}
+		if (!m_hot_read_pages.empty()) {
+			NoteProactiveWrite(vaddr, size);
 		}
 	}
 
