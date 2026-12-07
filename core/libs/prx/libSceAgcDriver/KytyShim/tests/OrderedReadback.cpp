@@ -1116,6 +1116,7 @@ void TestRewindFlushDeferral(RenderContext& renderer, uint64_t base_addr) {
 		std::memcpy(&val_q0, reinterpret_cast<const void*>(out_q0), sizeof(val_q0));
 		Require(val_q0 == 0x4444ddddu, "rewind defer case 3: blocked IT_REWIND write failed after release");
 	}
+}
 
 void TestRewindPolling(RenderContext& renderer, uint64_t base_addr) {
 	auto&      gpu       = renderer.GetGpu();
