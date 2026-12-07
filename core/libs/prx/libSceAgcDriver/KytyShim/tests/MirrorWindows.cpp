@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/hostCopyQueue.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include <vk_mem_alloc.h>
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/frontend/decode/RecordReach.h"
@@ -2761,6 +2762,164 @@ const char* CheckHeapBudget(GraphicContext& graphics, uint64_t address) {
 	return failure;
 }
 
+const char* CheckHeapLimit(GraphicContext& graphics) {
+	constexpr uint64_t GiB     = GuestMirror::GiB;
+	constexpr uint64_t Fixture = 962 * GiB;
+	constexpr auto     Aged    = std::chrono::milliseconds(MirrorEviction::YoungMs + 300);
+	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_limits {};
+	heap_limits.fill(VK_WHOLE_SIZE);
+	const auto& memory_props = graphics.physical_device_memory_properties;
+	bool        has_local_heap = false;
+	for (uint32_t heap = 0; heap < memory_props.memoryHeapCount; heap++) {
+		if ((memory_props.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) &&
+		    memory_props.memoryHeaps[heap].size >= GuestMirror::ChunkBytes) {
+			heap_limits[heap] = GuestMirror::ChunkBytes;
+			has_local_heap    = true;
+		}
+	}
+	if (!has_local_heap) {
+		g_skipped = "device has no device-local heap large enough for one mirror chunk";
+		return nullptr;
+	}
+	struct Allocators {
+		VmaAllocator bounded = nullptr;
+		VmaAllocator spill   = nullptr;
+		~Allocators() {
+			if (bounded != nullptr) vmaDestroyAllocator(bounded);
+			if (spill != nullptr) vmaDestroyAllocator(spill);
+		}
+	} allocators;
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block = mirror->BlockSize();
+	if (GuestMirror::ChunkBytes < 2 * block || GuestMirror::ChunkBytes % block != 0) {
+		g_skipped = "mirror block size incompatible with chunk limit check";
+		return nullptr;
+	}
+	AddressReader reader(graphics, scheduler, block);
+	VmaVulkanFunctions functions {};
+	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
+	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	VmaAllocatorCreateInfo allocator_info {};
+	allocator_info.instance         = graphics.instance;
+	allocator_info.physicalDevice   = graphics.physical_device;
+	allocator_info.device           = graphics.device;
+	allocator_info.pVulkanFunctions = &functions;
+	allocator_info.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
+	allocator_info.flags            = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	if (graphics.memory_budget_ext_enabled) {
+		allocator_info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+	}
+	if (graphics.memory_priority_ext_enabled) {
+		allocator_info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
+	}
+	allocator_info.pHeapSizeLimit = heap_limits.data();
+	if (vmaCreateAllocator(&allocator_info, &allocators.bounded) != VK_SUCCESS) {
+		return "could not create bounded test allocator";
+	}
+	allocator_info.pHeapSizeLimit = nullptr;
+	if (vmaCreateAllocator(&allocator_info, &allocators.spill) != VK_SUCCESS) {
+		return "could not create spill test allocator";
+	}
+	struct Swap {
+		GraphicContext& graphics;
+		VmaAllocator    saved_allocator;
+		VmaAllocator    saved_spill;
+		~Swap() {
+			graphics.allocator       = saved_allocator;
+			graphics.spill_allocator = saved_spill;
+			MirrorWindowsTestAccess::ForgetMemory(graphics);
+		}
+	} swap {graphics, graphics.allocator, graphics.spill_allocator};
+	graphics.allocator       = allocators.bounded;
+	graphics.spill_allocator = allocators.spill;
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+
+	const auto bytes = GuestMirror::ChunkBytes + 2 * block;
+	void*      guest = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+		return "could not map guest backing for heap limit check";
+	}
+	struct Unmap {
+		uint64_t at;
+		uint64_t bytes;
+		~Unmap() { static_cast<void>(sceKernelMunmap(at, bytes)); }
+	} unmap {Fixture, bytes};
+	if (!renderer.MapMemory(Fixture, bytes)) return "could not register windows for heap limit check";
+	auto* words = reinterpret_cast<uint32_t*>(Fixture);
+	for (uint64_t index = 0; index < bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
+	const auto request = [&](uint64_t at, uint64_t size) {
+		return buffers.ObtainRange(at, size, false, false).first->Handle() == mirror->Handle();
+	};
+	const auto reads_back = [&](uint64_t at) {
+		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(block), (at - Fixture) / sizeof(uint32_t));
+	};
+	const auto age = [&] {
+		for (int fold = 0; fold < 4; fold++) {
+			buffers.RunGarbageCollector();
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		std::this_thread::sleep_for(Aged);
+	};
+
+	const auto check = [&]() -> const char* {
+		const auto step = std::min<uint64_t>(uint64_t {1} << 20u, GuestMirror::ChunkBytes);
+		for (uint64_t offset = 0; offset < GuestMirror::ChunkBytes; offset += step) {
+			const auto size = std::min(step, GuestMirror::ChunkBytes - offset);
+			if (!request(Fixture + offset, size)) return "chunk 0 request did not use the mirror";
+			Finish(scheduler);
+		}
+		if (!Bound(*mirror, Fixture, GuestMirror::ChunkBytes)) return "chunk 0 was not bound";
+		const auto before = mirror->Totals();
+		if (before.chunks != 1) return "first chunk allocation did not create exactly one chunk";
+		if (before.spilled_chunks != 0) return "first chunk spilled while under the heap limit";
+		if (before.starvations != 0) return "first chunk starved while under the heap limit";
+
+		const auto extra = Fixture + GuestMirror::ChunkBytes;
+		if (CanSpill(graphics, *mirror)) {
+			if (!request(extra, block)) return "extra block request did not use the mirror";
+			Finish(scheduler);
+			if (!Bound(*mirror, extra, block)) return "extra block was not bound via host spill";
+			const auto after = mirror->Totals();
+			if (after.spilled_chunks != 1) return "extra block past heap limit did not spill to host memory";
+			if (after.chunks != 2) return "host spill did not allocate a second chunk";
+			if (!reads_back(extra)) return "spilled block does not read its guest bytes";
+		} else {
+			age();
+			if (!request(extra, block)) return "extra block request did not use the mirror";
+			mirror->Flush();
+			for (int poll = 0; poll < 2'000 && mirror->Starved() == 0; poll++) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			if (mirror->Starved() == 0) {
+				return "allocation past heap limit bypassed via spill allocator instead of starving";
+			}
+			buffers.PaceGuestMirror();
+			mirror->WaitIdle();
+			const auto after = mirror->Totals();
+			if (after.chunks != 1) return "allocation past heap limit grew device-local chunks via spill allocator";
+			if (after.starvations != before.starvations + 1) return "allocation past heap limit was not counted as a starvation";
+			if (after.spoiled_blocks != before.spoiled_blocks) return "starved bind with clean cold blocks was left unbound";
+			if (after.early_unbinds == before.early_unbinds) return "cold blocks were not given back before the starved bind";
+			if (!Bound(*mirror, extra, block)) return "extra block was not bound after reclaiming cold blocks";
+			if (!reads_back(extra)) return "recovered block does not read its guest bytes";
+		}
+		return nullptr;
+	};
+	const auto* failure = check();
+	renderer.UnmapMemory(Fixture, bytes);
+	Finish(scheduler);
+	return failure;
+}
+
 uint64_t MapGuestFixture() {
 	constexpr uint64_t Fixture = 960 * GuestMirror::GiB - 3 * BufferCache::MIRROR_BLOCK_SIZE;
 	void*              guest   = reinterpret_cast<void*>(Fixture);
@@ -2813,6 +2972,7 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 	const bool sparse_import_only     = mode == 1;
 	const bool refreshable_holes_only = mode == 2;
 	const bool gaps_only              = mode == 3;
+	const bool heap_limit_only        = mode == 4;
 	Common::InitializeThreads();
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
@@ -2839,6 +2999,18 @@ extern "C" int RunKytyMirrorWindowsTest(int mode) {
 			return 77;
 		}
 		std::printf("%s: sparse import ok\n", Name);
+		return 0;
+	}
+	if (heap_limit_only) {
+		if (const auto* failure = CheckHeapLimit(graphics)) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
+		if (!g_skipped.empty()) {
+			std::printf("%s: skipped, %s\n", Name, g_skipped.c_str());
+			return 77;
+		}
+		std::printf("%s: heap limit ok\n", Name);
 		return 0;
 	}
 #ifdef _WIN32
