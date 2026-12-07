@@ -17,6 +17,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <semaphore>
 #include <span>
 #include <thread>
@@ -142,7 +143,9 @@ private:
 	void              StopExecution();
 	void              ExecuteSync(Common::UniqueFunction<void>&& command);
 	bool              Process(Submission& submission);
-	bool              HasReadyCommands();
+	bool              HasReadyCommands(std::optional<uint32_t> exclude_queue = std::nullopt);
+	bool              CanDeferFlush(bool has_ready) noexcept;
+	void              ResetDeferredFlush() noexcept;
 	void              NotifyLabelProgress();
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
@@ -189,6 +192,8 @@ private:
 	uint32_t                          m_waiting_queues = 0;
 	uint32_t                          m_current_queue  = 0;
 	bool                              m_batch_open = false;
+	uint32_t                          m_deferred_flush_count    = 0;
+	int64_t                           m_deferred_flush_start_ns = 0;
 	std::atomic<uint64_t>             m_progress_epoch {0};
 	std::atomic<uint64_t>             m_label_compare_submits {0};
 #if defined(ANYPS5_KYTY)
