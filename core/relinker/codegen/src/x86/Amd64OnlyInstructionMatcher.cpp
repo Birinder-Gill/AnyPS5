@@ -172,16 +172,7 @@ bool _validWait(const DecodedInstruction& instr) {
 }
 
 bool _canLeadAmd64OnlyOpcode(const std::uint8_t* data, const std::size_t length) {
-    std::size_t pos = 0;
-    while (pos < length) {
-        const std::uint8_t b = data[pos];
-        if ((b >= 0x40 && b <= 0x4F) || b == 0xF2 || b == 0xF3 || b == 0xF0 || b == 0x66 || b == 0x67 ||
-            b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) {
-            ++pos;
-            continue;
-        }
-        break;
-    }
+    const auto pos = DecodedInstruction{data, length}.OpcodeOffset();
     if (pos >= length)
         return false;
     const std::uint8_t lead = data[pos];

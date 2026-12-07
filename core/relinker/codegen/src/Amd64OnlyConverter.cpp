@@ -59,7 +59,7 @@ public:
     }
 
     [[nodiscard]] std::optional<std::uint64_t> FindFirstAfter(const std::uint64_t start, const std::uint64_t end) const {
-        if (_segmentSize == 0 || start >= end || end - start <= 1 || end <= _mappedAddress || start + 1 >= _mappedAddress + _segmentSize)
+        if (_segmentSize == 0 || start >= end || end - start <= 1 || end <= _mappedAddress)
             return std::nullopt;
         const auto loAddress = start + 1;
         const auto beginBit = loAddress <= _mappedAddress ? std::size_t{0} : static_cast<std::size_t>(loAddress - _mappedAddress);
@@ -374,16 +374,7 @@ BranchTargetBits Amd64OnlyConverter::_collectBranchTargets(
         return inside != 0 && inside < match.Length && inside > DecodedInstruction{seg.data() + match.Offset, match.Length}.OpcodeOffset();
     };
     const auto mayNeedBranchTargetDecode = [&](const std::uint8_t* data, const std::size_t length) {
-        std::size_t pos = 0;
-        while (pos < length) {
-            const std::uint8_t b = data[pos];
-            if ((b >= 0x40 && b <= 0x4F) || b == 0xF2 || b == 0xF3 || b == 0xF0 || b == 0x66 || b == 0x67 ||
-                b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) {
-                ++pos;
-                continue;
-            }
-            break;
-        }
+        const auto pos = DecodedInstruction{data, length}.OpcodeOffset();
         if (pos >= length)
             return false;
         const std::uint8_t op = data[pos];
@@ -463,28 +454,12 @@ void Amd64OnlyConverter::_convertSegment(
         fileBytes.begin() + static_cast<std::ptrdiff_t>(segOffset + segSize)
     );
 
-    const X64InstructionDecoder decoder;
+    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); });
     std::vector<InstructionMatch> matches;
     matches.reserve(segSize / 3);
-    if (progress) progress(completed, total);
-    std::size_t lastReport = 0;
-    for (std::size_t offset = 0; offset < segSize;) {
-        const auto* cursor = seg.data() + offset;
-        const auto available = segSize - offset;
-        std::size_t length = 0;
-        try {
-            length = decoder.Decode(cursor, available);
-        } catch (const CodegenException& e) {
-            if (std::all_of(cursor, cursor + available, [](const std::uint8_t b) { return b == 0; })) break;
-            throw CodegenException(std::string("Cannot decode instruction: ") + e.what(), ph.Offset + offset);
-        }
-        matches.push_back({offset, length});
-        offset += length;
-        if (progress && offset - lastReport >= 65536) {
-            progress(completed + offset, total);
-            lastReport = offset;
-        }
-    }
+    _atFileOffset(ph.Offset, [&] {
+        scanner->VisitCodeSection(seg, 0, seg.size(), [&](const InstructionMatch& match) { matches.push_back(match); });
+    });
 
     if (progress) progress(completed + segSize, total);
     std::vector<Pending> pending;
