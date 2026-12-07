@@ -9,6 +9,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
@@ -22,10 +23,14 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#if defined(__linux__)
+#include "../src/Faults.hpp"
+#endif
 
 #include <spirv-tools/libspirv.hpp>
 #include <xxhash.h>
@@ -304,6 +309,48 @@ struct PipelineCacheTestAccess {
 	                            const HW::Shader& shaders, DrawRenderState& state, bool prefer_generic)
 	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		return cache.ResolveGraphicsPrograms(context, user_config, shaders, state, nullptr, prefer_generic);
+	static const ShaderModule* SeedGraphicsProgram(
+	    PipelineCache& cache, const ShaderParams& params, const ShaderPixelInputInfo& input,
+	    std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> plan,
+	    const ShaderRecompiler::IR::ResourceSpecialization& specialization, bool generic_graphics,
+	    bool has_flat_srt, std::optional<uint32_t> cpu_consumed_slot,
+	    uint32_t push_data_cursor) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		ShaderProgramKey        key {};
+		const ShaderKeySwitches switches {
+		    .lane_pairs       = cache.m_lane_pairs,
+		    .generic_graphics = generic_graphics,
+		    .runtime_buffers  = cache.m_runtime_buffers,
+		    .runtime_samplers = cache.m_runtime_samplers,
+		};
+		SetShaderLookupKey(key, params, input, cache.m_guest_traversal, switches);
+		PipelineCache::Program program;
+		program.resource_plan = std::move(plan);
+		ShaderModule module;
+		module.id                             = generic_graphics ? 0x77770002ull : 0x77770003ull;
+		module.info.stage                     = ShaderType::Pixel;
+		module.info.shader_hash               = params.hash;
+		module.info.bindings.generic_graphics = generic_graphics;
+		module.info.bindings.descriptor_counts[static_cast<size_t>(
+		    ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] = has_flat_srt ? 1u : 0u;
+		module.info.bindings.push_data_start_dword =
+		    ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, module.info.bindings.ShaderDataDwords());
+		if (cpu_consumed_slot.has_value()) {
+			module.info.info.address_bases.push_back({*cpu_consumed_slot, *cpu_consumed_slot});
+		}
+		module.specialization = specialization;
+		program.modules.push_back(std::move(module));
+		auto [it, inserted] = cache.m_program_cache.insert_or_assign(key, std::move(program));
+		return &it->second.modules.front();
+	}
+	static const ShaderModule* GetGraphicsProgramUnlocked(
+	    PipelineCache& cache, const ShaderParams& params, ShaderPixelInputInfo& input, uint32_t& push_data_cursor,
+	    bool prefer_generic) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const bool previous = PipelineCache::SetExecuteUnlockedForTest(true);
+		cache.LockPrograms();
+		const auto* result = cache.GetProgram(params, input, push_data_cursor, prefer_generic);
+		cache.UnlockPrograms();
+		(void)PipelineCache::SetExecuteUnlockedForTest(previous);
+		return result;
 	}
 };
 
@@ -2101,6 +2148,281 @@ void GenericGraphicsUnlocksProgramLock(GraphicContext& graphics) {
 }
 
 void CachedRuntimeDescriptorRouting(GraphicContext& graphics);
+#if defined(__linux__)
+void GraphicsRevalidateCpuConsumedGpuWrittenBetweenResolveAndExecute(GraphicContext& graphics) {
+	constexpr uint64_t PageBytes  = 4096u;
+	constexpr uint64_t GuestBytes = 0x200000u;
+	void*              guest      = nullptr;
+	if (sceKernelMapFlexibleMemory(&guest, GuestBytes, 0x03, 0) != 0 || guest == nullptr) {
+		Check(false, "revalidate cpu flat load: map guest memory");
+		return;
+	}
+	std::memset(guest, 0, GuestBytes);
+	const auto base_addr = reinterpret_cast<uint64_t>(guest);
+
+	RenderContext renderer(graphics);
+	renderer.InitializeGpu(nullptr);
+	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+	KytyShim::InstallFaultChain();
+	struct Cleanup {
+		RenderContext& renderer;
+		uint64_t       base;
+		uint64_t       bytes;
+		~Cleanup() {
+			renderer.GetGpu().WaitForIdle();
+			renderer.UnmapMemory(base, bytes);
+			KytyShim::RemoveFaultChain();
+			Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+			renderer.ShutdownGpu();
+			(void)sceKernelMunmap(base, bytes);
+		}
+	} const cleanup {renderer, base_addr, GuestBytes};
+	renderer.MapMemory(base_addr, GuestBytes);
+	if (!renderer.GetGpu().Pipelined()) {
+		return;
+	}
+
+	const auto cpu_addr     = base_addr + 0x010000u;
+	const auto gpu_addr     = base_addr + 0x080000u;
+	const auto no_flat_addr = base_addr + 0x100000u;
+	uint32_t   init_cpu     = 0x11110000u;
+	uint32_t   init_gpu     = 0x22220000u;
+	uint32_t   init_noflat  = 0x33330000u;
+	Libs::LibKernel::Memory::WriteBacking(cpu_addr, &init_cpu, sizeof(init_cpu));
+	Libs::LibKernel::Memory::WriteBacking(gpu_addr, &init_gpu, sizeof(init_gpu));
+	Libs::LibKernel::Memory::WriteBacking(no_flat_addr, &init_noflat, sizeof(init_noflat));
+
+	ShaderRecompiler::IR::CompiledShaderInfo info_cpu;
+	info_cpu.bindings.descriptor_counts[static_cast<size_t>(
+	    ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] = 1u;
+	info_cpu.info.address_bases.push_back({0u, 1u});
+
+	ShaderRecompiler::IR::CompiledShaderInfo info_gpu;
+	info_gpu.bindings.descriptor_counts[static_cast<size_t>(
+	    ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] = 1u;
+
+	ShaderRecompiler::IR::CompiledShaderInfo info_no_flat;
+
+	ProgramResolution res;
+	res.Reset();
+	res.stages         = 3u;
+	res.stage_infos[0] = &info_cpu;
+	res.stage_infos[1] = &info_gpu;
+	res.stage_infos[2] = &info_no_flat;
+	res.resources[0].flattened_srt = {0u, 0u};
+	res.resources[1].flattened_srt = {0u};
+	res.resources[2].flattened_srt = {0u};
+
+	res.reads.SetStage(0u);
+	res.reads.RecordLoad(cpu_addr, init_cpu, 0u);
+	res.reads.SetStage(1u);
+	res.reads.RecordLoad(gpu_addr, init_gpu, 0u);
+	res.reads.SetStage(2u);
+	res.reads.RecordLoad(no_flat_addr, init_noflat, 0u);
+
+	renderer.GetGpu().SendCommandSync([&] {
+		auto& scheduler = renderer.GetCommandScheduler();
+		auto& buffers   = renderer.GetBufferCache();
+		if (!scheduler.Recording()) {
+			scheduler.BeginCommand();
+		}
+		const auto fill = [&](uint64_t addr, uint32_t word) {
+			const auto [buf, off] = buffers.ObtainRange(addr, sizeof(word), true);
+			Check(buf != nullptr, "revalidate cpu flat load: obtain GPU buffer range");
+			if (buf != nullptr) {
+				buf->Fill(off, sizeof(word), word);
+			}
+		};
+		fill(cpu_addr, 0x44440000u);
+		fill(gpu_addr, 0x55550000u);
+		fill(no_flat_addr, 0x66660000u);
+		(void)PageBytes;
+
+		Check(res.Revalidate(true), "graphics revalidation with GPU writes in current tick succeeds");
+		Check(res.resources[0].gpu_flat_loads.empty() && res.resources[0].flattened_srt[0] == 0x44440000u,
+		      "CPU-consumed Resolve-succeeded flat address reads current-tick GPU write on CPU");
+		Check(res.resources[1].gpu_flat_loads.size() == 1u &&
+		          res.resources[1].gpu_flat_loads[0].address == gpu_addr &&
+		          res.resources[1].gpu_flat_loads[0].slot == 0u &&
+		          res.resources[1].gpu_flat_loads[0].count == 1u,
+		      "GPU-only Resolve-succeeded flat address in another graphics stage stays deferred to GPU");
+		Check(Libs::LibKernel::Memory::MayFaultOnGpuRead(gpu_addr, sizeof(uint32_t)),
+		      "GPU-only flat address page remains GPU-modified without CPU readback");
+		Check(res.resources[2].gpu_flat_loads.empty() && res.resources[2].flattened_srt[0] == 0x66660000u,
+		      "graphics stage without FlattenedSrt binding stays on CPU and sees current-tick GPU write");
+	});
+}
+
+void GraphicsDeferredCpuFlatReadUnlocksProgramLock(GraphicContext& graphics) {
+	constexpr uint64_t GuestBytes = 0x100000u;
+	void*              guest      = nullptr;
+	if (sceKernelMapFlexibleMemory(&guest, GuestBytes, 0x03, 0) != 0 || guest == nullptr) {
+		Check(false, "deferred flat unlock: map guest memory");
+		return;
+	}
+	std::memset(guest, 0, GuestBytes);
+	const auto base_addr = reinterpret_cast<uint64_t>(guest);
+
+	const auto cpu_addr   = base_addr + 0x10000u;
+	const auto gpu_addr   = base_addr + 0x20000u;
+	const auto sharp_addr = base_addr + 0x30000u;
+	const std::array<uint32_t, 4> sharp {static_cast<uint32_t>(base_addr + 0x40000u),
+	                                     static_cast<uint32_t>((base_addr + 0x40000u) >> 32u), 1024u,
+	                                     0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)};
+	std::memcpy(reinterpret_cast<void*>(sharp_addr), sharp.data(), sizeof(sharp));
+
+	const std::vector<uint32_t> code {0x34020082u, 0xf4000200u, 0xfa000000u, 0xf4080301u, 0xfa000000u,
+	                                  0xbf8c0000u, 0x7e040208u, 0xe0701000u, 0x80030201u, 0xbf810000u};
+	ShaderPixelInputInfo        compile_pixel {};
+	std::vector<uint32_t>       compile_user(16u, 0u);
+	ShaderRecompiler::CompileOptions compile_opts;
+	compile_opts.stage            = ShaderType::Pixel;
+	compile_opts.wave_size        = 64u;
+	compile_opts.shader_hash      = 0x77770009ull;
+	compile_opts.user_data        = compile_user;
+	compile_opts.input_info.pixel = &compile_pixel;
+	const auto prepared_source    = ShaderRecompiler::PrepareShaderSource(code, compile_opts);
+	auto       translated         = ShaderRecompiler::TranslateProgram(prepared_source.decoded, compile_opts);
+	auto       plan               = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(
+        ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+
+	RenderContext renderer(graphics);
+	renderer.InitializeGpu(nullptr);
+	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+	KytyShim::InstallFaultChain();
+	struct Cleanup {
+		RenderContext& renderer;
+		uint64_t       base;
+		uint64_t       bytes;
+		~Cleanup() {
+			renderer.GetGpu().WaitForIdle();
+			renderer.UnmapMemory(base, bytes);
+			KytyShim::RemoveFaultChain();
+			Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+			renderer.ShutdownGpu();
+			(void)sceKernelMunmap(base, bytes);
+		}
+	} const cleanup {renderer, base_addr, GuestBytes};
+	renderer.MapMemory(base_addr, GuestBytes);
+	if (!renderer.GetGpu().Pipelined()) {
+		return;
+	}
+
+	uint32_t flat_slot = UINT32_MAX;
+	{
+		uint32_t trial_word = 0x12345678u;
+		Libs::LibKernel::Memory::WriteBacking(cpu_addr, &trial_word, sizeof(trial_word));
+		const std::array<uint32_t, 4> user {static_cast<uint32_t>(cpu_addr), static_cast<uint32_t>(cpu_addr >> 32u),
+		                                    static_cast<uint32_t>(sharp_addr),
+		                                    static_cast<uint32_t>(sharp_addr >> 32u)};
+		ShaderRecompiler::IR::ResourceSnapshot       trial_res;
+		ShaderRecompiler::IR::ResourceSpecialization trial_spec;
+		ShaderRecompiler::IR::SrtRuntime trial_rt {.user_data = user, .runtime_stride = true};
+		trial_rt.record_load = [](void* ud, uint64_t address, uint32_t, uint32_t slot) {
+			const auto& ctx = *static_cast<std::pair<uint64_t, uint32_t*>*>(ud);
+			if (address == ctx.first && slot != ShaderRecompiler::IR::NoFlatSlot &&
+			    !ShaderRecompiler::IR::IsDescriptorSlot(slot) && slot != ShaderRecompiler::IR::ZeroTestSlot) {
+				*ctx.second = slot & ~ShaderRecompiler::IR::UnreadFlatSlotFlag;
+			}
+		};
+		std::pair<uint64_t, uint32_t*> ctx {cpu_addr, &flat_slot};
+		trial_rt.userdata = &ctx;
+		Check(ShaderRecompiler::IR::MaterializeResources(*plan, trial_rt, trial_res, trial_spec),
+		      "deferred flat unlock: trial materialization succeeds");
+		Check(flat_slot != UINT32_MAX, "deferred flat unlock: shader emits a flattened SRT slot");
+		if (flat_slot == UINT32_MAX) {
+			return;
+		}
+		ShaderPixelInputInfo seed_input {};
+		ShaderParams         seed_params;
+		seed_params.hash            = 0x77770009ull;
+		seed_params.user_data_count = static_cast<uint32_t>(user.size());
+		uint32_t cursor             = ShaderRecompiler::IR::PushData::GraphicsStageCursor(ShaderType::Pixel);
+		auto&    cache     = renderer.GetPipelineCache();
+		(void)Access::SeedGraphicsProgram(cache, seed_params, seed_input, plan, trial_spec, true, true, flat_slot,
+		                                  cursor);
+		(void)Access::SeedGraphicsProgram(cache, seed_params, seed_input, plan, trial_spec, false, true, flat_slot,
+		                                  cursor);
+	}
+
+	const auto run_case = [&](bool prefer_generic, bool cpu_consumed, uint64_t target_addr, uint32_t gpu_value) {
+		ShaderPixelInputInfo input {};
+		const std::array<uint32_t, 4> user {static_cast<uint32_t>(target_addr), static_cast<uint32_t>(target_addr >> 32u),
+		                                    static_cast<uint32_t>(sharp_addr),
+		                                    static_cast<uint32_t>(sharp_addr >> 32u)};
+		ShaderParams params;
+		params.hash = 0x77770009ull;
+		std::copy_n(user.data(), user.size(), params.user_data.data());
+		params.user_data_count = static_cast<uint32_t>(user.size());
+		auto& cache            = renderer.GetPipelineCache();
+		if (!cpu_consumed) {
+			ShaderRecompiler::IR::ResourceSnapshot       spec_res;
+			ShaderRecompiler::IR::ResourceSpecialization spec;
+			uint32_t word = 0u;
+			Libs::LibKernel::Memory::WriteBacking(target_addr, &word, sizeof(word));
+			ShaderRecompiler::IR::SrtRuntime rt {.user_data = user, .runtime_stride = true};
+			(void)ShaderRecompiler::IR::MaterializeResources(*plan, rt, spec_res, spec);
+			const uint32_t cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(ShaderType::Pixel);
+			(void)Access::SeedGraphicsProgram(cache, params, input, plan, spec, prefer_generic, true, std::nullopt,
+			                                  cursor);
+		}
+		renderer.GetGpu().SendCommandSync([&] {
+			auto& scheduler = renderer.GetCommandScheduler();
+			auto& buffers   = renderer.GetBufferCache();
+			if (!scheduler.Recording()) {
+				scheduler.BeginCommand();
+			}
+			const auto [buf, off] = buffers.ObtainRange(target_addr, sizeof(gpu_value), true);
+			Check(buf != nullptr, "deferred flat unlock: obtain GPU buffer range");
+			if (buf != nullptr) {
+				buf->Fill(off, sizeof(gpu_value), gpu_value);
+			}
+			struct HookState {
+				PipelineCache& cache;
+				bool           flushed  = false;
+				bool           unlocked = true;
+			} hook_state {cache};
+			scheduler.SetSubmitHook(
+			    [](void* userdata, Libs::Graphics::CommandBuffer&, SubmitInfo&) {
+				    auto&              state = *static_cast<HookState*>(userdata);
+				    state.flushed            = true;
+				    std::promise<void> done;
+				    auto               fut = done.get_future();
+				    std::jthread       contender([&] {
+					    Access::TryAcquireAndReleaseProgramLock(state.cache);
+					    done.set_value();
+				    });
+				    if (fut.wait_for(2s) != std::future_status::ready) {
+					    state.unlocked = false;
+					    contender.detach();
+				    }
+			    },
+			    &hook_state);
+			uint32_t    cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(ShaderType::Pixel);
+			const auto* mod    = Access::GetGraphicsProgramUnlocked(cache, params, input, cursor, prefer_generic);
+			scheduler.SetSubmitHook(nullptr, nullptr);
+			Check(mod != nullptr && input.stage.resources != nullptr, "deferred flat unlock: GetProgram returns module");
+			if (mod == nullptr || input.stage.resources == nullptr) {
+				return;
+			}
+			if (cpu_consumed) {
+				Check(hook_state.flushed && hook_state.unlocked,
+				      std::string("CPU-required graphics flat read flushes current tick outside m_program_lock (") +
+				          (prefer_generic ? "generic)" : "cached)"));
+				Check(input.stage.resources->gpu_flat_loads.empty() &&
+				          input.stage.resources->flattened_srt[flat_slot] == gpu_value,
+				      "CPU-required graphics flat read observes current-tick GPU write");
+			} else {
+				Check(!hook_state.flushed && input.stage.resources->gpu_flat_loads.size() == 1u,
+				      "GPU-only graphics flat read defers to gpu_flat_loads without flushing");
+			}
+		});
+	};
+	run_case(true, true, cpu_addr, 0x77771234u);
+	run_case(false, true, cpu_addr, 0x77775678u);
+	run_case(true, false, gpu_addr, 0x88881234u);
+}
+#endif
 
 int Run(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
@@ -2645,13 +2967,18 @@ extern "C" int RunKytyGenericGraphicsUnlockTest() {
 		Common::InitializeThreads();
 		KytyShim::StartRuntime();
 		KytyShimTests::TestVulkanDevice gpu;
-		if (const auto* unavailable = gpu.Initialize()) {
+		if (const auto* unavailable = gpu.Initialize(false, true)) {
 			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
 			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n",
 			             name, required ? "FAILED" : "skipped", unavailable);
 			return required ? 1 : 77;
 		}
+		Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
 		GenericGraphicsUnlocksProgramLock(gpu.graphics);
+#if defined(__linux__)
+		GraphicsRevalidateCpuConsumedGpuWrittenBetweenResolveAndExecute(gpu.graphics);
+		GraphicsDeferredCpuFlatReadUnlocksProgramLock(gpu.graphics);
+#endif
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", name);
 		return 0;
