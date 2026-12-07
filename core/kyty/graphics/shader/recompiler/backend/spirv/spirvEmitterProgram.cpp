@@ -711,46 +711,72 @@ bool PairSharedEmission(const IR::Inst& inst) {
 	return op != Op::GetAddressResource && op != Op::GetSrtResource && op != Op::Phi;
 }
 
-std::unordered_set<const IR::Inst*> FindPairSharedValues(const IR::Program& program) {
-	std::unordered_set<const IR::Inst*> shared;
+void FindPairSharedValues(const IR::Program& program, FlatPtrSet<IR::Inst>& out) {
+	out.Clear();
+	struct Candidate {
+		const IR::Inst* inst;
+		uint8_t         shared;
+		uint8_t         root;
+	};
+	std::vector<Candidate>         candidates;
+	FlatPtrMap<IR::Inst, uint32_t> index_of;
+	size_t                         inst_estimate = 0;
+	for (const auto* block: program.blocks) {
+		inst_estimate += block->Instructions().size();
+	}
+	candidates.reserve(inst_estimate);
+	index_of.Reset(inst_estimate);
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
-			if (PairSharedRoot(program, inst) || PairSharedCandidate(program, inst)) shared.insert(&inst);
+			const bool is_root = PairSharedRoot(program, inst);
+			if (is_root || PairSharedCandidate(program, inst)) {
+				const uint32_t idx = static_cast<uint32_t>(candidates.size());
+				candidates.push_back({&inst, 1u, static_cast<uint8_t>(is_root ? 1u : 0u)});
+				index_of.Insert(&inst, idx);
+			}
 		}
 	}
 	const auto invariant = [&](IR::Value value) {
 		value = value.Resolve();
 		if (value.IsImmediate()) return true;
 		const auto* definition = value.TryInstruction();
-		return definition != nullptr && shared.contains(definition);
+		if (definition == nullptr) return false;
+		const uint32_t idx = index_of.FindOrMax(definition);
+		return idx != UINT32_MAX && candidates[idx].shared != 0u;
 	};
 	for (bool changed = true; changed;) {
 		changed = false;
-		for (const auto* block: program.blocks) {
-			for (const auto& inst: *block) {
-				if (!shared.contains(&inst) || PairSharedRoot(program, inst)) continue;
-				const auto op = inst.GetOpcode();
-				const bool address_load = op == IR::ValueOpcode::LoadAddressU8 ||
-				                          op == IR::ValueOpcode::LoadAddressU16 ||
-				                          op == IR::ValueOpcode::LoadAddressU32;
-				for (size_t index = 0; index < inst.NumArgs(); index++) {
-					if (invariant(inst.Arg(index))) continue;
-					if (address_load && index + 1u == inst.NumArgs() && IsDispatchBoundOnly(inst.Arg(index))) continue;
-					shared.erase(&inst);
-					changed = true;
-					break;
-				}
+		for (auto& cand: candidates) {
+			if (cand.shared == 0u || cand.root != 0u) continue;
+			const auto& inst         = *cand.inst;
+			const auto  op           = inst.GetOpcode();
+			const bool  address_load = op == IR::ValueOpcode::LoadAddressU8 ||
+			                           op == IR::ValueOpcode::LoadAddressU16 ||
+			                           op == IR::ValueOpcode::LoadAddressU32;
+			for (size_t index = 0; index < inst.NumArgs(); index++) {
+				if (invariant(inst.Arg(index))) continue;
+				if (address_load && index + 1u == inst.NumArgs() && IsDispatchBoundOnly(inst.Arg(index))) continue;
+				cand.shared = 0u;
+				changed     = true;
+				break;
 			}
 		}
 	}
-	return shared;
+	size_t live = 0;
+	for (const auto& cand: candidates) {
+		if (cand.shared != 0u) ++live;
+	}
+	out.Reserve(live);
+	for (const auto& cand: candidates) {
+		if (cand.shared != 0u) out.Insert(cand.inst);
+	}
 }
 
 void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 &&
 	    (PairSharedRoot(ctx.state.program, inst) ||
-	     (ctx.state.pair_shared.contains(&inst) && PairSharedEmission(inst)))) {
+	     (ctx.state.pair_shared.Contains(&inst) && PairSharedEmission(inst)))) {
 		ctx.Define(inst, ctx.other_half->Result(inst));
 		return;
 	}
@@ -1886,10 +1912,11 @@ void EmitProgram(EmitterState& state) {
 		ctx.dispatcher_spills       = &dispatch.spills[0];
 		high.dispatcher_spills      = &dispatch.spills[1];
 	}
+	auto regions = FindOutlinedRegions(program);
 	state.converged_calls = program.stage == ShaderType::Compute && !program.inlined_call_entries.empty() &&
-	                        !program.dispatcher_fallback && !FindOutlinedRegions(program).empty();
+	                        !program.dispatcher_fallback && !regions.empty();
 	if (state.lane_count == 2 && !program.dispatcher_fallback && program.inlined_call_entries.empty()) {
-		state.pair_shared = FindPairSharedValues(program);
+		FindPairSharedValues(program, state.pair_shared);
 	}
 	DeclareMirrorMetadata(state);
 	DefineIndirectBufferLoads(ctx);
@@ -1907,7 +1934,6 @@ void EmitProgram(EmitterState& state) {
 			high.relative_vgpr_variable = state.builder.AllocateId();
 		}
 	}
-	auto regions = FindOutlinedRegions(program);
 	const auto per_invocation = regions.empty() ? spv::StorageClassFunction : spv::StorageClassPrivate;
 	if (!regions.empty()) {
 		state.scratch_storage_class = spv::StorageClassPrivate;

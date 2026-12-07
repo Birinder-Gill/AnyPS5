@@ -8,8 +8,9 @@
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
-static constexpr size_t InitialSpirvSectionReserve         = 4096;
-static constexpr size_t InitialSpirvFunctionSectionReserve = 32768;
+static constexpr size_t InitialSpirvAnnotationReserve      = 256;
+static constexpr size_t InitialSpirvDeclarationReserve     = 512;
+static constexpr size_t InitialSpirvFunctionSectionReserve = 4096;
 
 static void AppendInstructionWords(std::vector<uint32_t>& section, const uint32_t* words,
                                    size_t words_num) {
@@ -23,9 +24,8 @@ static void AppendInstructionWords(std::vector<uint32_t>& section, const uint32_
 }
 
 Builder::Builder(uint32_t version): m_version(version) {
-	m_debug.reserve(InitialSpirvSectionReserve);
-	m_annotations.reserve(InitialSpirvSectionReserve);
-	m_declarations.reserve(InitialSpirvSectionReserve);
+	m_annotations.reserve(InitialSpirvAnnotationReserve);
+	m_declarations.reserve(InitialSpirvDeclarationReserve);
 	m_functions.reserve(InitialSpirvFunctionSectionReserve);
 	m_decl_table.resize(256);
 	m_decl_pool.reserve(1024);

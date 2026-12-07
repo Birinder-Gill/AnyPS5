@@ -3,24 +3,204 @@
 
 #include <algorithm>
 #include <array>
-#include <unordered_map>
+#include <atomic>
+#include <memory>
 #include <utility>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+
+namespace {
+
+struct ConditionSet {
+	static constexpr size_t InlineCapacity = 4;
+
+	size_t size() const { return total; }
+	bool   empty() const { return total == 0; }
+	void   clear() {
+		total = 0;
+		overflow.clear();
+	}
+
+	const Inst* const* begin() const {
+		return total <= InlineCapacity ? inline_items.data() : overflow.data();
+	}
+	const Inst* const* end() const { return begin() + total; }
+
+	void insert_sorted(const Inst* inst) {
+		if (total <= InlineCapacity) {
+			for (size_t i = 0; i < total; ++i) {
+				if (inline_items[i] == inst) return;
+				if (inline_items[i] > inst) {
+					if (total < InlineCapacity) {
+						for (size_t j = total; j > i; --j) {
+							inline_items[j] = inline_items[j - 1];
+						}
+						inline_items[i] = inst;
+						++total;
+						return;
+					}
+					spill_and_insert(i, inst);
+					return;
+				}
+			}
+			if (total < InlineCapacity) {
+				inline_items[total++] = inst;
+				return;
+			}
+			spill_and_insert(total, inst);
+			return;
+		}
+		const auto found = std::ranges::lower_bound(overflow, inst);
+		if (found == overflow.end() || *found != inst) {
+			overflow.insert(found, inst);
+			total = overflow.size();
+		}
+	}
+
+	bool contains(const Inst* inst) const {
+		const auto* b = begin();
+		const auto* e = end();
+		if (total <= InlineCapacity) {
+			for (size_t i = 0; i < total; ++i) {
+				if (b[i] == inst) return true;
+			}
+			return false;
+		}
+		return std::binary_search(b, e, inst);
+	}
+
+	bool intersect_with(const ConditionSet& other) {
+		if (total == 0) return false;
+		const auto before = total;
+		if (total <= InlineCapacity) {
+			size_t write = 0;
+			for (size_t i = 0; i < total; ++i) {
+				if (other.contains(inline_items[i])) {
+					inline_items[write++] = inline_items[i];
+				}
+			}
+			total = write;
+			return total != before;
+		}
+		std::erase_if(overflow, [&](const Inst* c) { return !other.contains(c); });
+		total = overflow.size();
+		if (total <= InlineCapacity) {
+			for (size_t i = 0; i < total; ++i) {
+				inline_items[i] = overflow[i];
+			}
+			overflow.clear();
+		}
+		return total != before;
+	}
+
+	bool includes(const ConditionSet& other) const {
+		return std::includes(begin(), end(), other.begin(), other.end());
+	}
+
+private:
+	void spill_and_insert(size_t pos, const Inst* inst) {
+		overflow.reserve(InlineCapacity + 4);
+		overflow.assign(inline_items.begin(), inline_items.begin() + pos);
+		overflow.push_back(inst);
+		overflow.insert(overflow.end(), inline_items.begin() + pos, inline_items.begin() + total);
+		total = overflow.size();
+	}
+
+	std::array<const Inst*, InlineCapacity> inline_items {};
+	std::vector<const Inst*>                overflow;
+	size_t                                  total = 0;
+};
+
+struct Demand {
+	bool         reached        = false;
+	bool         changed        = false;
+	uint8_t      external_state = 2u;
+	ConditionSet conditions;
+
+	void Reset() {
+		reached        = false;
+		changed        = false;
+		external_state = 2u;
+		conditions.clear();
+	}
+};
+
+struct DceScratch {
+	std::vector<std::pair<Block*, Block::iterator>> iters;
+	std::vector<Inst*>                              insts;
+	std::vector<Inst*>                              pending;
+	std::vector<Block*>                             branch_candidates;
+	std::vector<Demand>                             demands;
+	std::vector<std::pair<const Inst*, Demand>>     external_demands;
+};
+
+class DceScratchPool {
+public:
+	static constexpr size_t Capacity = 64;
+
+	struct Guard {
+		DceScratch* ptr   = nullptr;
+		bool        owned = false;
+
+		explicit Guard(DceScratchPool& p): pool(p) {
+			for (auto& slot: pool.slots) {
+				if (auto* taken = slot.exchange(nullptr, std::memory_order_acquire)) {
+					ptr = taken;
+					return;
+				}
+			}
+			ptr   = new DceScratch();
+			owned = true;
+		}
+		~Guard() {
+			if (ptr == nullptr) {
+				return;
+			}
+			for (auto& slot: pool.slots) {
+				DceScratch* expected = nullptr;
+				if (slot.compare_exchange_strong(expected, ptr, std::memory_order_release,
+				                                 std::memory_order_relaxed)) {
+					return;
+				}
+			}
+			delete ptr;
+		}
+		Guard(const Guard&)            = delete;
+		Guard& operator=(const Guard&) = delete;
+
+		DceScratchPool& pool;
+	};
+
+	~DceScratchPool() {
+		for (auto& slot: slots) {
+			delete slot.exchange(nullptr, std::memory_order_relaxed);
+		}
+	}
+
+	Guard Acquire() { return Guard(*this); }
+
+private:
+	std::array<std::atomic<DceScratch*>, Capacity> slots {};
+};
+
+DceScratchPool g_dce_pool;
+
+}
 
 void RemoveIdentities(Program& program) {
 	for (auto& write: program.scalar_writes) {
 		const auto value = write.value.Resolve();
 		write.value = value.IsImmediate() && value.GetType() == Type::U32 ? value : Value {};
 	}
+	auto        scratch       = g_dce_pool.Acquire();
+	auto&       to_erase      = scratch.ptr->iters;
+	auto&       dirty_sources = scratch.ptr->insts;
+	to_erase.clear();
+	dirty_sources.clear();
 	for (auto* block: program.blocks) {
 		block->condition       = block->condition.Resolve();
 		block->indirect_target = block->indirect_target.Resolve();
-	}
-	std::vector<std::pair<Block*, Block::iterator>> to_erase;
-	std::vector<Inst*>                              dirty_sources;
-	for (auto* block: program.blocks) {
 		for (auto it = block->begin(); it != block->end(); ++it) {
 			if (it->GetOpcode() != ValueOpcode::Identity) {
 				continue;
@@ -58,7 +238,7 @@ void RemoveIdentities(Program& program) {
 	for (auto* src: dirty_sources) {
 		src->SetDefinition(0, 0u);
 		if (!src->uses.empty()) {
-			std::erase_if(src->uses, is_identity_use);
+			src->uses.erase_if(is_identity_use);
 		}
 	}
 	for (const auto& [block, it]: to_erase) {
@@ -68,10 +248,20 @@ void RemoveIdentities(Program& program) {
 }
 
 void EliminateDeadCode(const BlockList& blocks) {
-	std::vector<Inst*>                              pending;
-	std::vector<std::pair<Block*, Block::iterator>> dead_iters;
-	std::vector<Inst*>                              dirty_live;
-	bool                                            changed;
+	auto  scratch           = g_dce_pool.Acquire();
+	auto& pending           = scratch.ptr->pending;
+	auto& dead_iters        = scratch.ptr->iters;
+	auto& dirty_live        = scratch.ptr->insts;
+	auto& branch_candidates = scratch.ptr->branch_candidates;
+	branch_candidates.clear();
+	for (auto* block: blocks) {
+		const auto& term = block->terminator;
+		if (term.kind == CFG::TerminatorKind::ConditionalBranch && !term.loop_header &&
+		    !block->condition.IsImmediate()) {
+			branch_candidates.push_back(block);
+		}
+	}
+	bool changed;
 	do {
 		pending.clear();
 		dead_iters.clear();
@@ -81,7 +271,7 @@ void EliminateDeadCode(const BlockList& blocks) {
 		for (auto* block: blocks) {
 			for (auto& inst: *block) {
 				++total_insts;
-				inst.live = inst.MayHaveSideEffects();
+				inst.live = HasSideEffects(inst.GetOpcode());
 				if (inst.live) {
 					++live_count;
 					pending.push_back(&inst);
@@ -144,7 +334,7 @@ void EliminateDeadCode(const BlockList& blocks) {
 			for (auto* input: dirty_live) {
 				input->SetDefinition(0, 0u);
 				if (!input->uses.empty()) {
-					std::erase_if(input->uses, is_dead_use);
+					input->uses.erase_if(is_dead_use);
 				}
 			}
 			for (const auto& [block, it]: dead_iters) {
@@ -154,10 +344,9 @@ void EliminateDeadCode(const BlockList& blocks) {
 		}
 
 		changed = false;
-		for (auto* block: blocks) {
+		for (auto* block: branch_candidates) {
+			if (block->condition.IsImmediate()) continue;
 			const auto& term = block->terminator;
-			if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.loop_header ||
-			    block->condition.IsImmediate()) continue;
 			for (const bool take_true: {false, true}) {
 				const auto* empty = take_true ? term.false_block : term.true_block;
 				const auto* merge = take_true ? term.true_block : term.false_block;
@@ -387,112 +576,6 @@ bool IsPredicatedPerLane(const Inst& inst) {
 	       AddressOpcodeInfoOf(op).access != AddressAccess::None;
 }
 
-struct ConditionSet {
-	static constexpr size_t InlineCapacity = 4;
-
-	size_t size() const { return total; }
-	bool   empty() const { return total == 0; }
-	void   clear() {
-		total = 0;
-		overflow.clear();
-	}
-
-	const Inst* const* begin() const {
-		return total <= InlineCapacity ? inline_items.data() : overflow.data();
-	}
-	const Inst* const* end() const { return begin() + total; }
-
-	void insert_sorted(const Inst* inst) {
-		if (total <= InlineCapacity) {
-			for (size_t i = 0; i < total; ++i) {
-				if (inline_items[i] == inst) return;
-				if (inline_items[i] > inst) {
-					if (total < InlineCapacity) {
-						for (size_t j = total; j > i; --j) {
-							inline_items[j] = inline_items[j - 1];
-						}
-						inline_items[i] = inst;
-						++total;
-						return;
-					}
-					spill_and_insert(i, inst);
-					return;
-				}
-			}
-			if (total < InlineCapacity) {
-				inline_items[total++] = inst;
-				return;
-			}
-			spill_and_insert(total, inst);
-			return;
-		}
-		const auto found = std::ranges::lower_bound(overflow, inst);
-		if (found == overflow.end() || *found != inst) {
-			overflow.insert(found, inst);
-			total = overflow.size();
-		}
-	}
-
-	bool contains(const Inst* inst) const {
-		const auto* b = begin();
-		const auto* e = end();
-		if (total <= InlineCapacity) {
-			for (size_t i = 0; i < total; ++i) {
-				if (b[i] == inst) return true;
-			}
-			return false;
-		}
-		return std::binary_search(b, e, inst);
-	}
-
-	bool intersect_with(const ConditionSet& other) {
-		if (total == 0) return false;
-		const auto before = total;
-		if (total <= InlineCapacity) {
-			size_t write = 0;
-			for (size_t i = 0; i < total; ++i) {
-				if (other.contains(inline_items[i])) {
-					inline_items[write++] = inline_items[i];
-				}
-			}
-			total = write;
-			return total != before;
-		}
-		std::erase_if(overflow, [&](const Inst* c) { return !other.contains(c); });
-		total = overflow.size();
-		if (total <= InlineCapacity) {
-			for (size_t i = 0; i < total; ++i) {
-				inline_items[i] = overflow[i];
-			}
-			overflow.clear();
-		}
-		return total != before;
-	}
-
-	bool includes(const ConditionSet& other) const {
-		return std::includes(begin(), end(), other.begin(), other.end());
-	}
-
-private:
-	void spill_and_insert(size_t pos, const Inst* inst) {
-		overflow.reserve(InlineCapacity + 4);
-		overflow.assign(inline_items.begin(), inline_items.begin() + pos);
-		overflow.push_back(inst);
-		overflow.insert(overflow.end(), inline_items.begin() + pos, inline_items.begin() + total);
-		total = overflow.size();
-	}
-
-	std::array<const Inst*, InlineCapacity> inline_items {};
-	std::vector<const Inst*>                overflow;
-	size_t                                  total = 0;
-};
-
-struct Demand {
-	bool         reached = false;
-	bool         changed = false;
-	ConditionSet conditions;
-};
-
 void AddConditions(Value condition, ConditionSet& conditions) {
 	condition = condition.Resolve();
 	if (condition.IsImmediate()) {
@@ -549,24 +632,37 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 			inst.SetDefinition(0, static_cast<uint32_t>(++inst_count));
 		}
 	}
-	const PassIndexReset                    reset {blocks};
-	std::vector<Demand>                     demands(inst_count);
-	std::vector<uint8_t>                    is_external(inst_count, 0u);
-	std::unordered_map<const Inst*, Demand> external_demands;
-	for (size_t idx = 0; auto* block: blocks) {
-		for (const auto& inst: *block) {
-			if (std::ranges::any_of(inst.Uses(), [](const Use& use) { return use.user->Parent() == nullptr; })) {
-				is_external[idx] = 1u;
-			}
-			++idx;
-		}
+	const PassIndexReset reset {blocks};
+	auto                 pool_guard       = g_dce_pool.Acquire();
+	auto&                demands          = pool_guard.ptr->demands;
+	auto&                external_demands = pool_guard.ptr->external_demands;
+	if (demands.size() < inst_count) {
+		demands.resize(inst_count);
 	}
+	for (size_t i = 0; i < inst_count; ++i) {
+		demands[i].Reset();
+	}
+	external_demands.clear();
 	const auto demand_for = [&](const Inst* inst) -> Demand& {
 		const auto slot = inst->Definition(0);
-		if (slot != 0u && slot <= demands.size()) {
+		if (slot != 0u && slot <= inst_count) {
 			return demands[slot - 1u];
 		}
-		return external_demands[inst];
+		for (auto& [key, val]: external_demands) {
+			if (key == inst) {
+				return val;
+			}
+		}
+		external_demands.emplace_back(inst, Demand {});
+		return external_demands.back().second;
+	};
+	const auto is_external = [](const Inst& inst, Demand& entry) -> bool {
+		if (entry.external_state == 2u) {
+			entry.external_state =
+			    std::ranges::any_of(inst.Uses(), [](const Use& use) { return use.user->Parent() == nullptr; })
+			        ? 1u : 0u;
+		}
+		return entry.external_state != 0u;
 	};
 	const auto meet = [&](Value value, const ConditionSet& conditions) {
 		value = value.Resolve();
@@ -576,7 +672,9 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 		}
 		auto& demand = demand_for(inst);
 		if (!demand.reached) {
-			demand = {true, true, conditions};
+			demand.reached    = true;
+			demand.changed    = true;
+			demand.conditions = conditions;
 			return true;
 		}
 		const bool changed = demand.conditions.intersect_with(conditions);
@@ -595,12 +693,19 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 			}
 			auto& instructions = (*block)->Instructions();
 			for (auto inst = instructions.rbegin(); inst != instructions.rend(); ++inst) {
-				const auto op       = inst->GetOpcode();
-				const auto slot     = inst->Definition(0);
-				const bool external = slot != 0u && slot <= is_external.size() && is_external[slot - 1u] != 0u;
-				if (IsLaneLocal(op) && !external) {
+				const auto op = inst->GetOpcode();
+				if (IsLaneLocal(op)) {
 					auto& entry = demand_for(&*inst);
-					if (!entry.reached || !entry.changed) {
+					if (!first) {
+						if (!entry.reached || !entry.changed || is_external(*inst, entry)) {
+							continue;
+						}
+					} else if (is_external(*inst, entry)) {
+						for (size_t arg = 0; arg < inst->NumArgs(); arg++) {
+							changed |= meet(inst->Arg(arg), every_lane);
+						}
+						continue;
+					} else if (!entry.reached || !entry.changed) {
 						continue;
 					}
 					entry.changed = false;
@@ -617,7 +722,7 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 					}
 				} else if (!first) {
 					continue;
-				} else if (IsPredicatedPerLane(*inst) && !external) {
+				} else if (IsPredicatedPerLane(*inst) && !is_external(*inst, demand_for(&*inst))) {
 					const auto predicate = inst->Arg(inst->NumArgs() - 1);
 					scratch.clear();
 					AddConditions(predicate, scratch);
@@ -638,12 +743,8 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 			if (!IsSelectOpcode(inst.GetOpcode())) {
 				continue;
 			}
-			const auto slot = inst.Definition(0);
-			if (slot != 0u && slot <= is_external.size() && is_external[slot - 1u] != 0u) {
-				continue;
-			}
-			const auto& entry = demand_for(&inst);
-			if (!entry.reached) {
+			auto& entry = demand_for(&inst);
+			if (!entry.reached || is_external(inst, entry)) {
 				continue;
 			}
 			scratch.clear();

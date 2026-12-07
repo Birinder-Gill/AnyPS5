@@ -18,8 +18,6 @@ struct ScalarMaskTag {
 	auto      operator<=>(const ScalarMaskTag&) const = default;
 };
 enum class Flag : uint8_t { Scc, Exec, ExecLo, ExecHi, Vcc, VccLo, VccHi, M0, Count };
-static_assert(std::tuple_size_v<decltype(Block::ssa_flag_values)> ==
-              static_cast<size_t>(Flag::Count));
 struct GotoVariable {
 	uint32_t index                                  = 0;
 	auto     operator<=>(const GotoVariable&) const = default;
@@ -30,66 +28,77 @@ using Variable =
 struct DefTable {
 	void Init(size_t blocks) { block_count = blocks; }
 
-	const Value& Get(Block* block, ScalarReg reg) {
+	const Value& GetSlot(const std::vector<Value>& values, Block* block) const {
+		static const Value empty {};
+		if (values.empty()) return empty;
+		return values[block->Definition()];
+	}
+	void SetSlot(std::vector<Value>& values, Block* block, Value value) const {
+		if (values.empty()) values.resize(block_count);
+		values[block->Definition()] = value;
+	}
+
+	const Value& Get(Block* block, ScalarReg reg) const {
 		if (RegIndex(reg) >= NumScalarRegs) {
 			EXIT("SSA scalar read index is out of range: %u", RegIndex(reg));
 		}
-		return block->ssa_sreg_values[RegIndex(reg)];
+		return GetSlot(sreg_values[RegIndex(reg)], block);
 	}
 	void Set(Block* block, ScalarReg reg, Value value) {
 		if (RegIndex(reg) >= NumScalarRegs) {
 			EXIT("SSA scalar write index is out of range: %u", RegIndex(reg));
 		}
-		block->ssa_sreg_values[RegIndex(reg)] = value;
+		SetSlot(sreg_values[RegIndex(reg)], block, value);
 	}
-	const Value& Get(Block* block, ThreadBitScalarReg value) {
+	const Value& Get(Block* block, ThreadBitScalarReg value) const {
 		EXIT_IF(RegIndex(value.reg) >= NumScalarRegs);
-		return block->ssa_thread_bit_sreg_values[RegIndex(value.reg)];
+		return GetSlot(thread_bit_sreg_values[RegIndex(value.reg)], block);
 	}
 	void Set(Block* block, ThreadBitScalarReg value, Value definition) {
 		EXIT_IF(RegIndex(value.reg) >= NumScalarRegs);
-		block->ssa_thread_bit_sreg_values[RegIndex(value.reg)] = definition;
+		SetSlot(thread_bit_sreg_values[RegIndex(value.reg)], block, definition);
 	}
-	const Value& Get(Block* block, ScalarMaskTag value) {
+	const Value& Get(Block* block, ScalarMaskTag value) const {
 		EXIT_IF(RegIndex(value.reg) >= NumScalarRegs);
-		return block->ssa_sreg_mask_tags[RegIndex(value.reg)];
+		return GetSlot(sreg_mask_tags[RegIndex(value.reg)], block);
 	}
 	void Set(Block* block, ScalarMaskTag value, Value definition) {
 		EXIT_IF(RegIndex(value.reg) >= NumScalarRegs);
-		block->ssa_sreg_mask_tags[RegIndex(value.reg)] = definition;
+		SetSlot(sreg_mask_tags[RegIndex(value.reg)], block, definition);
 	}
 
-	const Value& Get(Block* block, VectorReg reg) {
+	const Value& Get(Block* block, VectorReg reg) const {
 		EXIT_IF(RegIndex(reg) >= NumVectorRegs);
-		return block->ssa_vreg_values[RegIndex(reg)];
+		return GetSlot(vreg_values[RegIndex(reg)], block);
 	}
 	void Set(Block* block, VectorReg reg, Value value) {
 		EXIT_IF(RegIndex(reg) >= NumVectorRegs);
-		block->ssa_vreg_values[RegIndex(reg)] = value;
+		SetSlot(vreg_values[RegIndex(reg)], block, value);
 	}
-	const Value& Get(Block* block, GotoVariable value) {
+	const Value& Get(Block* block, GotoVariable value) const {
 		static const Value empty {};
 		if (value.index >= goto_variables.size()) return empty;
-		const auto& values = goto_variables[value.index];
-		if (values.empty()) return empty;
-		return values[block->Definition()];
+		return GetSlot(goto_variables[value.index], block);
 	}
 	void Set(Block* block, GotoVariable value, Value definition) {
 		if (value.index >= goto_variables.size()) goto_variables.resize(value.index + 1u);
-		auto& values = goto_variables[value.index];
-		if (values.empty()) values.resize(block_count);
-		values[block->Definition()] = definition;
+		SetSlot(goto_variables[value.index], block, definition);
 	}
 
-	const Value& Get(Block* block, Flag flag) {
-		return block->ssa_flag_values[static_cast<size_t>(flag)];
+	const Value& Get(Block* block, Flag flag) const {
+		return GetSlot(flag_values[static_cast<size_t>(flag)], block);
 	}
 	void Set(Block* block, Flag flag, Value value) {
-		block->ssa_flag_values[static_cast<size_t>(flag)] = value;
+		SetSlot(flag_values[static_cast<size_t>(flag)], block, value);
 	}
 
-	std::vector<std::vector<Value>> goto_variables;
-	size_t                          block_count = 0u;
+	std::array<std::vector<Value>, NumScalarRegs> sreg_values {};
+	std::array<std::vector<Value>, NumScalarRegs> thread_bit_sreg_values {};
+	std::array<std::vector<Value>, NumScalarRegs> sreg_mask_tags {};
+	std::array<std::vector<Value>, NumVectorRegs> vreg_values {};
+	std::array<std::vector<Value>, static_cast<size_t>(Flag::Count)> flag_values {};
+	std::vector<std::vector<Value>>               goto_variables;
+	size_t                                        block_count = 0u;
 };
 
 Value InitialValue(ScalarReg) {

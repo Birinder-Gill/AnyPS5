@@ -111,12 +111,6 @@ public:
 	Value      condition;
 	Value      indirect_target;
 
-	std::array<Value, NumScalarRegs> ssa_sreg_values {};
-	std::array<Value, NumScalarRegs> ssa_thread_bit_sreg_values {};
-	std::array<Value, NumScalarRegs> ssa_sreg_mask_tags {};
-	std::array<Value, NumVectorRegs> ssa_vreg_values {};
-	std::array<Value, 8>             ssa_flag_values {};
-
 private:
 	InstructionList     instructions;
 	std::vector<Block*> predecessors;

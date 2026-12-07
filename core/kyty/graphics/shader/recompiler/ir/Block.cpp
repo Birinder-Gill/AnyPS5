@@ -28,7 +28,7 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 
 namespace {
 
-constexpr size_t ChunkSize       = 16000;
+constexpr size_t ChunkSize       = 65536;
 constexpr size_t HeaderSize      = 80;
 constexpr size_t MaxCachedChunks = 8;
 
@@ -151,8 +151,10 @@ void* AllocateInstNode(size_t size, size_t align) {
 	const size_t slot_align = std::max<size_t>(align, alignof(void*));
 	const size_t prefix     = slot_align;
 	const size_t payload    = std::max<size_t>(size, sizeof(FreeNode));
-	const size_t stride     = ((prefix + payload + slot_align - 1) / slot_align) * slot_align;
-	if (!g_slab.alive) {
+	const size_t stride     = (slot_align & (slot_align - 1u)) == 0u
+	                              ? ((prefix + payload + slot_align - 1u) & ~(slot_align - 1u))
+	                              : ((prefix + payload + slot_align - 1u) / slot_align) * slot_align;
+	if (!g_slab.alive) [[unlikely]] {
 		const size_t bytes  = HeaderSize + stride;
 		void*        raw    = ::operator new(bytes);
 		auto*        chunk  = new (raw) InstSlabChunk {};
@@ -166,18 +168,20 @@ void* AllocateInstNode(size_t size, size_t align) {
 		reinterpret_cast<InstSlabChunk**>(ptr)[-1] = chunk;
 		return ptr;
 	}
-	if (g_slab.tid == 0) {
-		g_slab.tid = g_next_tid.fetch_add(1u, std::memory_order_relaxed);
+	if (g_slab.tid == 0) [[unlikely]] {
+		g_slab.tid             = g_next_tid.fetch_add(1u, std::memory_order_relaxed);
+		g_slab_cleanup.touched = true;
 	}
-	g_slab_cleanup.touched = true;
-	InstSlabChunk* chunk   = nullptr;
-	for (auto* c = g_slab.partial_head; c != nullptr; c = c->next) {
-		if (c->slot_stride == stride && c->payload_size == payload) {
-			chunk = c;
-			break;
+	InstSlabChunk* chunk = g_slab.partial_head;
+	if (chunk == nullptr || chunk->slot_stride != stride || chunk->payload_size != payload) [[unlikely]] {
+		chunk = chunk != nullptr ? chunk->next : nullptr;
+		for (; chunk != nullptr; chunk = chunk->next) {
+			if (chunk->slot_stride == stride && chunk->payload_size == payload) {
+				break;
+			}
 		}
 	}
-	if (chunk == nullptr && g_slab.empty_head != nullptr) {
+	if (chunk == nullptr && g_slab.empty_head != nullptr) [[unlikely]] {
 		chunk             = g_slab.empty_head;
 		g_slab.empty_head = chunk->next;
 		--g_slab.empty_count;
@@ -245,14 +249,14 @@ void* AllocateInstNode(size_t size, size_t align) {
 
 void DeallocateInstNode(void* ptr, size_t, size_t) noexcept {
 	auto* chunk = reinterpret_cast<InstSlabChunk**>(ptr)[-1];
-	if (g_slab.alive && chunk->owner_tid == g_slab.tid) {
+	if (g_slab.alive && chunk->owner_tid == g_slab.tid) [[likely]] {
 		auto* node = static_cast<FreeNode*>(ptr);
 		node->next = chunk->local_free;
 		chunk->local_free = node;
 		++chunk->local_free_count;
 		KYTY_IR_ASAN_POISON(ptr, chunk->payload_size);
 		const uint32_t local_unused = chunk->local_free_count + (chunk->capacity - chunk->bump_index);
-		if (chunk->remaining.load(std::memory_order_acquire) == local_unused + 1u) {
+		if (chunk->remaining.load(std::memory_order_acquire) == local_unused + 1u) [[unlikely]] {
 			if (chunk->list_state == ChunkList::Partial) {
 				Unlink(g_slab.partial_head, chunk);
 			} else if (chunk->list_state == ChunkList::Full) {
