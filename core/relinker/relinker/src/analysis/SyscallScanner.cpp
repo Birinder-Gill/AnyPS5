@@ -383,20 +383,6 @@ static void MarkRangeBits(std::vector<std::uint64_t>& bits, const std::size_t be
     bits[lastWord] |= ~std::uint64_t{0} >> ((64 - (end & 63)) & 63);
 }
 
-static std::size_t OpcodeOffsetFast(const std::uint8_t* data, const std::size_t length) {
-    std::size_t pos = 0;
-    while (pos < length) {
-        const std::uint8_t b = data[pos];
-        if ((b >= 0x40 && b <= 0x4F) || b == 0xF2 || b == 0xF3 || b == 0xF0 || b == 0x66 || b == 0x67 ||
-            b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) {
-            ++pos;
-            continue;
-        }
-        break;
-    }
-    return pos;
-}
-
 static void QueueInstructionTargets(std::vector<std::size_t>& pending, const std::vector<std::uint64_t>& visitedBits, const std::vector<std::uint64_t>& unwindBits, const Codegen::DecodedInstructionInfo& info, const std::vector<std::uint8_t>& code, const std::size_t pos, const std::size_t limit) {
     if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
         const auto target = static_cast<std::int64_t>(pos + info.Length) + info.BranchDisp;
@@ -503,57 +489,28 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
 
     const std::string source(input);
     const auto functions = DiscoverRoutines(codeSection, limit, unwindRanges);
+    const auto scanner = Codegen::MakeInstructionScanner([&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Decode, source, completed, total}); }, functions);
     RecentInstructions recent;
     std::vector<std::size_t> trapped;
     const auto insideFunction = [&](const std::size_t offset) { return ContainsOffset(functions, offset); };
     std::size_t skipped = 0;
     std::optional<FileByteOffset> firstSkipped;
-    const Codegen::X64InstructionDecoder decoder;
-    std::size_t i = 0;
-    std::size_t range = 0;
-    std::size_t lastReport = 0;
-    progress.Report({Domain::ProgressStage::Decode, source, 0, limit});
-    while (i < limit) {
-        while (range < functions.size() && functions[range].End <= i) ++range;
-        const bool outsideUnwindRanges = !functions.empty() && (range == functions.size() || i < functions[range].Begin);
-        const std::size_t nextUnwindRange = outsideUnwindRanges && range < functions.size() ? functions[range].Begin : limit;
-        const std::uint8_t* cursor = codeSection.data() + i;
-        const std::size_t available = limit - i;
-
-        std::size_t length = 0;
-        try {
-            length = decoder.Decode(cursor, available);
-        } catch (const Codegen::CodegenException& e) {
-            if (std::all_of(cursor, cursor + available, [](const std::uint8_t b) { return b == 0; })) break;
-            if (!outsideUnwindRanges) throw Codegen::CodegenException(std::string("Cannot decode instruction: ") + e.what(), codeSectionOffset + i);
-            ++i;
-            continue;
-        }
-
-        if (length > nextUnwindRange - i) {
-            i = nextUnwindRange;
-            continue;
-        }
-
-        const Codegen::InstructionMatch match{codeSectionOffset + i, length};
+    scanner->VisitCodeSection(codeSection, codeSectionOffset, codeSectionSize, [&](const Codegen::InstructionMatch& match) {
         recent.Push(match);
-        const std::size_t start = i;
-        i += length;
-        if (i - lastReport >= 65536) {
-            progress.Report({Domain::ProgressStage::Decode, source, i, limit});
-            lastReport = i;
-        }
-
-        const auto opcodeOffset = OpcodeOffsetFast(cursor, length);
+        if (match.Offset < codeSectionOffset) throw RelinkerException("Instruction match precedes code section offset", match.Offset);
+        const std::size_t start = static_cast<std::size_t>(match.Offset - codeSectionOffset);
+        if (start > limit || match.Length > limit - start) throw RelinkerException("Instruction match exceeds code section", match.Offset);
+        const auto opcodeOffset = Codegen::DecodedInstruction{codeSection.data() + start, match.Length}.OpcodeOffset();
         const std::size_t opcode = start + opcodeOffset;
-        const std::size_t spanLimit = std::min(limit, start + length);
+        const std::size_t spanLimit = std::min(limit, start + static_cast<std::size_t>(match.Length));
+
         if (opcode >= spanLimit || (codeSection[opcode] != SYSCALL_BYTE0 && codeSection[opcode] != INT80_BYTE0))
-            continue;
+            return;
 
         const auto kind = ClassifyForbiddenInstruction(codeSection, opcode, spanLimit);
 
         if (kind == ForbiddenInstruction::None)
-            continue;
+            return;
 
         const bool sdkStub = kind == ForbiddenInstruction::Invocation &&
             (IsSdkSyscallStub(codeSection, opcode, limit) || IsSdkMmanSyscallStub(codeSection, opcode, limit, recent, codeSectionOffset));
@@ -562,7 +519,7 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
             std::ostringstream message;
             message << "Trapping SDK syscall instruction at code offset 0x" << std::hex << match.Offset << '\n';
             progress.Message(message.str());
-            continue;
+            return;
         }
 
         std::optional<std::uint64_t> number;
@@ -573,7 +530,7 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
         if (!unwindRanges.empty() && !number && !insideFunction(start)) {
             ++skipped;
             if (!firstSkipped) firstSkipped = match.Offset;
-            continue;
+            return;
         }
 
         if (kind == ForbiddenInstruction::Invocation && IsInterruptTableEntry(codeSection, opcode, limit, recent, codeSectionOffset)) {
@@ -581,7 +538,7 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
             std::ostringstream message;
             message << "Trapping int 0x80 in a software interrupt table at code offset 0x" << std::hex << match.Offset << '\n';
             progress.Message(message.str());
-            continue;
+            return;
         }
 
         std::ostringstream msg;
@@ -596,8 +553,7 @@ std::vector<std::size_t> SyscallScanner::ScanCodeSectionForSyscalls(const std::v
         RelinkerException error(msg.str(), match.Offset);
         error.InputPath = source;
         throw error;
-    }
-    progress.Report({Domain::ProgressStage::Decode, source, limit, limit});
+    });
     if (skipped != 0) {
         std::ostringstream message;
         message << "Skipped " << std::dec << skipped << " syscall byte pattern(s) without a syscall number outside the unwind functions, the first at code offset 0x" << std::hex << *firstSkipped << '\n';

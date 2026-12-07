@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <unordered_map>
 
 namespace Relinker {
 
@@ -44,7 +45,7 @@ bool OnlyPadding(std::span<const std::uint8_t> code, std::size_t from, std::size
     return true;
 }
 
-std::size_t TableEntries(std::span<const std::uint8_t> code, std::size_t table, std::size_t end, std::size_t firstTable, const std::vector<std::uint8_t>& instructionStarts) {
+std::size_t TableEntries(std::span<const std::uint8_t> code, std::size_t table, std::size_t end, std::size_t firstTable, const std::vector<bool>& instructionStarts) {
     std::size_t entries = 0;
     while (table + (entries + 1) * 4 <= end) {
         std::int32_t relative = 0;
@@ -58,7 +59,7 @@ std::size_t TableEntries(std::span<const std::uint8_t> code, std::size_t table, 
     return entries;
 }
 
-std::size_t TablesEnd(std::span<const std::uint8_t> code, std::size_t firstTable, const std::vector<TableLoad>& loads, const std::vector<std::uint8_t>& instructionStarts) {
+std::size_t TablesEnd(std::span<const std::uint8_t> code, std::size_t firstTable, const std::vector<TableLoad>& loads, const std::vector<bool>& instructionStarts) {
     auto table = firstTable;
     while (table < code.size()) {
         auto end = code.size();
@@ -74,7 +75,8 @@ std::size_t TablesEnd(std::span<const std::uint8_t> code, std::size_t firstTable
 
 struct TrailingScanWorkspace {
     std::vector<TableLoad> Loads;
-    std::vector<std::uint8_t> InstructionStarts;
+    std::vector<bool> InstructionStarts;
+    std::unordered_map<std::size_t, std::size_t> FirstLoadAtTarget;
 };
 
 struct EmbeddedScanState {
@@ -123,8 +125,8 @@ std::size_t FindTrailingRelativeJumpTableWithWorkspace(
     }
     const Codegen::X64InstructionDecoder decoder;
     workspace.Loads.clear();
-    workspace.InstructionStarts.assign(code.size() + 1, 0);
-    std::size_t maxLoadTarget = 0;
+    workspace.InstructionStarts.assign(code.size() + 1, false);
+    workspace.FirstLoadAtTarget.clear();
     bool flowEnded = false;
     bool sawIndirectJump = false;
     std::size_t lastIndirectJump = 0;
@@ -134,17 +136,18 @@ std::size_t FindTrailingRelativeJumpTableWithWorkspace(
     }
     for (std::size_t position = 0; position < code.size();) {
         workspace.InstructionStarts[position] = 1;
-        if (flowEnded && sawIndirectJump && position <= maxLoadTarget) {
-            for (const auto& load : workspace.Loads) {
-                if (load.Target != position || load.At >= lastIndirectJump) continue;
-                const auto end = TablesEnd(code, position, workspace.Loads, workspace.InstructionStarts);
-                if (end == 0) continue;
-                const auto aligned = std::min<std::size_t>(code.size(), static_cast<std::size_t>(((codeAddress + end + 15) & ~VirtualAddress{15}) - codeAddress));
-                const auto checkedTo = std::max(aligned, std::min(code.size(), unwindEnd));
-                const bool toRangeEnd = OnlyPadding(code, end, code.size(), decoder);
-                if (!toRangeEnd && !OnlyPadding(code, end, checkedTo, decoder)) continue;
-                if (tableEnd) *tableEnd = toRangeEnd ? code.size() : checkedTo;
-                return position;
+        if (flowEnded && sawIndirectJump) {
+            const auto firstLoad = workspace.FirstLoadAtTarget.find(position);
+            if (firstLoad != workspace.FirstLoadAtTarget.end() && firstLoad->second < lastIndirectJump) {
+                if (const auto end = TablesEnd(code, position, workspace.Loads, workspace.InstructionStarts); end != 0) {
+                    const auto aligned = std::min<std::size_t>(code.size(), static_cast<std::size_t>(((codeAddress + end + 15) & ~VirtualAddress{15}) - codeAddress));
+                    const auto checkedTo = std::max(aligned, std::min(code.size(), unwindEnd));
+                    const bool toRangeEnd = OnlyPadding(code, end, code.size(), decoder);
+                    if (toRangeEnd || OnlyPadding(code, end, checkedTo, decoder)) {
+                        if (tableEnd) *tableEnd = toRangeEnd ? code.size() : checkedTo;
+                        return position;
+                    }
+                }
             }
         }
         Codegen::DecodedInstructionInfo info;
@@ -159,11 +162,11 @@ std::size_t FindTrailingRelativeJumpTableWithWorkspace(
         if (info.HasRipRelativeDisp && !info.IsTwoByteOpcode && info.OpcodeOffset < info.Length && info.Length >= 4 && code[position + info.OpcodeOffset] == 0x8d) {
             std::int32_t displacement = 0;
             std::memcpy(&displacement, code.data() + next - 4, sizeof(displacement));
-            if (displacement > 0 && static_cast<std::uint64_t>(displacement) <= code.size() - next) {
+            if (displacement >= 0 && static_cast<std::uint64_t>(displacement) < code.size() - next) {
                 const auto target = next + static_cast<std::size_t>(displacement);
-                if (target < code.size()) {
+                if (displacement != 0) {
                     workspace.Loads.push_back({position, target});
-                    if (target > maxLoadTarget) maxLoadTarget = target;
+                    workspace.FirstLoadAtTarget.try_emplace(target, position);
                 }
                 if (embeddedState != nullptr && inFunc && target >= unwindEnd) {
                     const auto candidate = codeAddress + target;
@@ -425,6 +428,7 @@ std::vector<RelativeJumpTable> FindRelativeJumpTables(std::span<const std::uint8
     }
     std::vector<std::uint64_t> exploredGapBits(bitWords, 0);
     std::vector<std::uint64_t> decodedBits(bitWords, 0);
+    std::sort(pendingTargets.begin(), pendingTargets.end());
     while (!pendingTargets.empty()) {
         const auto current = pendingTargets.back();
         pendingTargets.pop_back();
