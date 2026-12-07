@@ -2576,25 +2576,45 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	    !program.info.samplers.empty()) {
 		return {};
 	}
-	std::unordered_set<const Block*> visited;
-	const auto*                      block = program.blocks.front();
-	const Inst*                      store = nullptr;
-	for (;;) {
-		if (block == nullptr || !visited.insert(block).second) return {};
-		for (const auto& inst: *block) {
-			if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) return {};
+	const auto single_block = [&](const Block* single) -> const Inst* {
+		const Inst* found = nullptr;
+		for (const auto& inst: *single) {
+			if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) return nullptr;
 			if (!inst.MayHaveSideEffects()) continue;
-			if (store != nullptr || (BufferAccessOf(inst.GetOpcode()) != BufferAccess::Write &&
-			                         inst.GetOpcode() != ValueOpcode::ImageWrite))
-				return {};
-			store = &inst;
+			if (found != nullptr || (BufferAccessOf(inst.GetOpcode()) != BufferAccess::Write &&
+			                         inst.GetOpcode() != ValueOpcode::ImageWrite)) {
+				return nullptr;
+			}
+			found = &inst;
 		}
-		const auto& term = block->terminator;
-		if (term.kind == CFG::TerminatorKind::Return) break;
-		if (term.kind != CFG::TerminatorKind::Branch) return {};
-		block = term.true_block;
+		return found;
+	};
+	const Inst* store = nullptr;
+	if (program.blocks.size() == 1u) {
+		const auto* entry = program.blocks.front();
+		if (entry == nullptr || entry->terminator.kind != CFG::TerminatorKind::Return) return {};
+		store = single_block(entry);
+	} else {
+		std::unordered_set<const Block*> visited;
+		const auto*                      block = program.blocks.front();
+		for (;;) {
+			if (block == nullptr || !visited.insert(block).second) return {};
+			for (const auto& inst: *block) {
+				if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) return {};
+				if (!inst.MayHaveSideEffects()) continue;
+				if (store != nullptr || (BufferAccessOf(inst.GetOpcode()) != BufferAccess::Write &&
+				                         inst.GetOpcode() != ValueOpcode::ImageWrite))
+					return {};
+				store = &inst;
+			}
+			const auto& term = block->terminator;
+			if (term.kind == CFG::TerminatorKind::Return) break;
+			if (term.kind != CFG::TerminatorKind::Branch) return {};
+			block = term.true_block;
+		}
+		if (visited.size() != program.blocks.size()) return {};
 	}
-	if (store == nullptr || visited.size() != program.blocks.size()) return {};
+	if (store == nullptr) return {};
 	for (const auto& buffer: program.info.buffers) {
 		if (buffer.read && (!buffer.scalar || buffer.written)) return {};
 	}
@@ -2836,13 +2856,17 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	bool capture_control_reads = false;
 	bool uniform_control = false;
 	const auto control_value_count = plan.value_storage.size();
-	struct ControlValue {
-		Value value;
-		bool  complete = false;
-	};
-	PtrMap<const Block*, uint32_t> block_indices;
-	bool                           valid_blocks = !program.has_address_writes;
-	if (valid_blocks) {
+	const bool needs_control_flow = !program.has_address_writes &&
+	                                (program.blocks.size() > 1u ||
+	                                 (!program.blocks.empty() &&
+	                                  program.blocks[0]->terminator.kind != CFG::TerminatorKind::Return));
+	if (needs_control_flow) {
+		struct ControlValue {
+			Value value;
+			bool  complete = false;
+		};
+		PtrMap<const Block*, uint32_t> block_indices;
+		bool                           valid_blocks = true;
 		block_indices.Reserve(program.blocks.size());
 		for (uint32_t i = 0; i < program.blocks.size(); i++) {
 			if (!block_indices.Insert(program.blocks[i], i)) {
@@ -2850,93 +2874,95 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 				break;
 			}
 		}
-	}
-	PtrMap<const Inst*, ControlValue> predicates;
-	struct PredicateCloner {
-		const Program&                        program;
-		ResourcePlan&                         plan;
-		RuntimeValueValidator&                validator;
-		const ValueCloner&                    clone_value;
-		const PtrMap<const Block*, uint32_t>& block_indices;
-		PtrMap<const Inst*, ControlValue>&    predicates;
-		bool&                                 uniform_control;
-		bool&                                 capture_control_reads;
+		if (valid_blocks) {
+			PtrMap<const Inst*, ControlValue> predicates;
+			struct PredicateCloner {
+				const Program&                        program;
+				ResourcePlan&                         plan;
+				RuntimeValueValidator&                validator;
+				const ValueCloner&                    clone_value;
+				const PtrMap<const Block*, uint32_t>& block_indices;
+				PtrMap<const Inst*, ControlValue>&    predicates;
+				bool&                                 uniform_control;
+				bool&                                 capture_control_reads;
 
-		Value operator()(Value value) const {
-			value = value.Resolve();
-			if (value.IsEmpty()) return {};
-			const auto* inst = value.TryInstruction();
-			if (inst == nullptr) {
-				uniform_control |= value.GetType() == Type::U1;
-				return validator.Validate(value, RuntimeValueType::Integer) ? value : Value {};
-			}
-			const auto [slot, inserted] = predicates.TryEmplace(inst);
-			if (!inserted) {
-				if (slot->value.complete || !slot->value.value.IsEmpty()) return slot->value.value;
-				if (value.GetType() != Type::U1 && value.GetType() != Type::U32) return {};
-				auto& undef = plan.value_storage.emplace_back(
-				    value.GetType() == Type::U1 ? ValueOpcode::UndefU1 : ValueOpcode::UndefU32);
-				return slot->value.value = Value(&undef);
-			}
-			const auto opaque = [&]() -> Value {
-				if (value.GetType() != Type::U1 && value.GetType() != Type::U32) return {};
-				auto& undef = plan.value_storage.emplace_back(
-				    value.GetType() == Type::U1 ? ValueOpcode::UndefU1 : ValueOpcode::UndefU32);
-				return predicates.FindExisting(inst).value = Value(&undef);
-			};
-			const auto finish = [&](Value projected) {
-				auto& entry    = predicates.FindExisting(inst);
-				entry.complete = true;
-				return entry.value = projected;
-			};
-			if (validator.Validate(value, RuntimeValueType::Integer)) {
-				uniform_control = true;
-				if (!capture_control_reads &&
-				    !validator.Validate(value, RuntimeValueType::ImmutableInteger)) {
-					capture_control_reads = true;
+				Value operator()(Value value) const {
+					value = value.Resolve();
+					if (value.IsEmpty()) return {};
+					const auto* inst = value.TryInstruction();
+					if (inst == nullptr) {
+						uniform_control |= value.GetType() == Type::U1;
+						return validator.Validate(value, RuntimeValueType::Integer) ? value : Value {};
+					}
+					const auto [slot, inserted] = predicates.TryEmplace(inst);
+					if (!inserted) {
+						if (slot->value.complete || !slot->value.value.IsEmpty()) return slot->value.value;
+						if (value.GetType() != Type::U1 && value.GetType() != Type::U32) return {};
+						auto& undef = plan.value_storage.emplace_back(
+						    value.GetType() == Type::U1 ? ValueOpcode::UndefU1 : ValueOpcode::UndefU32);
+						return slot->value.value = Value(&undef);
+					}
+					const auto opaque = [&]() -> Value {
+						if (value.GetType() != Type::U1 && value.GetType() != Type::U32) return {};
+						auto& undef = plan.value_storage.emplace_back(
+						    value.GetType() == Type::U1 ? ValueOpcode::UndefU1 : ValueOpcode::UndefU32);
+						return predicates.FindExisting(inst).value = Value(&undef);
+					};
+					const auto finish = [&](Value projected) {
+						auto& entry    = predicates.FindExisting(inst);
+						entry.complete = true;
+						return entry.value = projected;
+					};
+					if (validator.Validate(value, RuntimeValueType::Integer)) {
+						uniform_control = true;
+						if (!capture_control_reads &&
+						    !validator.Validate(value, RuntimeValueType::ImmutableInteger)) {
+							capture_control_reads = true;
+						}
+						return finish(clone_value(value));
+					}
+					const auto op = inst->GetOpcode();
+					if (op == ValueOpcode::ConditionRef) return finish((*this)(inst->Arg(0)));
+					if (op == ValueOpcode::Phi) {
+						if (inst->Parent() == nullptr || inst->Parent()->terminator.loop_header ||
+						    inst->NumPhiBlocks() != inst->NumArgs() || inst->NumArgs() == 0u ||
+						    (value.GetType() != Type::U1 && value.GetType() != Type::U32)) return finish(opaque());
+						std::vector<uint32_t> predecessors;
+						predecessors.reserve(inst->NumArgs());
+						for (size_t index = 0; index < inst->NumArgs(); ++index) {
+							const auto* predecessor = block_indices.Find(inst->PhiBlock(index));
+							if (predecessor == nullptr) return finish(opaque());
+							predecessors.push_back(*predecessor);
+						}
+						auto& node = plan.value_storage.emplace_back(op, inst->Flags<uint64_t>());
+						plan.control_phi_predecessors.emplace(&node, std::move(predecessors));
+						for (size_t index = 0; index < inst->NumArgs(); ++index)
+							node.AddPhiOperand(nullptr, (*this)(inst->Arg(index)));
+						return finish(Value(&node));
+					}
+					if (op != ValueOpcode::LogicalAnd && op != ValueOpcode::LogicalOr &&
+					    op != ValueOpcode::LogicalNot && op != ValueOpcode::IEqual32 &&
+					    op != ValueOpcode::INotEqual32 && op != ValueOpcode::ULessThan32 &&
+					    op != ValueOpcode::ULessThanEqual32 &&
+					    op != ValueOpcode::SelectU1 && op != ValueOpcode::SelectU32) return finish(opaque());
+					auto& node = plan.value_storage.emplace_back(op);
+					for (size_t index = 0; index < inst->NumArgs(); ++index)
+						node.SetArg(index, (*this)(inst->Arg(index)));
+					return finish(Value(&node));
 				}
-				return finish(clone_value(value));
+			};
+			const PredicateCloner ClonePredicate {
+			    program,    plan,          validator,       Clone,                 block_indices,
+			    predicates, uniform_control, capture_control_reads};
+			plan.control_flow = ResourceControlFlow(program, block_indices, ClonePredicate);
+			if (!uniform_control) {
+				plan.control_flow.clear();
+				plan.control_phi_predecessors.clear();
+				auto first = std::next(plan.value_storage.begin(), control_value_count);
+				for (auto it = first; it != plan.value_storage.end(); ++it) it->Invalidate();
+				plan.value_storage.erase(first, plan.value_storage.end());
 			}
-			const auto op = inst->GetOpcode();
-			if (op == ValueOpcode::ConditionRef) return finish((*this)(inst->Arg(0)));
-			if (op == ValueOpcode::Phi) {
-				if (inst->Parent() == nullptr || inst->Parent()->terminator.loop_header ||
-				    inst->NumPhiBlocks() != inst->NumArgs() || inst->NumArgs() == 0u ||
-				    (value.GetType() != Type::U1 && value.GetType() != Type::U32)) return finish(opaque());
-				std::vector<uint32_t> predecessors;
-				predecessors.reserve(inst->NumArgs());
-				for (size_t index = 0; index < inst->NumArgs(); ++index) {
-					const auto* predecessor = block_indices.Find(inst->PhiBlock(index));
-					if (predecessor == nullptr) return finish(opaque());
-					predecessors.push_back(*predecessor);
-				}
-				auto& node = plan.value_storage.emplace_back(op, inst->Flags<uint64_t>());
-				plan.control_phi_predecessors.emplace(&node, std::move(predecessors));
-				for (size_t index = 0; index < inst->NumArgs(); ++index)
-					node.AddPhiOperand(nullptr, (*this)(inst->Arg(index)));
-				return finish(Value(&node));
-			}
-			if (op != ValueOpcode::LogicalAnd && op != ValueOpcode::LogicalOr &&
-			    op != ValueOpcode::LogicalNot && op != ValueOpcode::IEqual32 &&
-			    op != ValueOpcode::INotEqual32 && op != ValueOpcode::ULessThan32 &&
-			    op != ValueOpcode::ULessThanEqual32 &&
-			    op != ValueOpcode::SelectU1 && op != ValueOpcode::SelectU32) return finish(opaque());
-			auto& node = plan.value_storage.emplace_back(op);
-			for (size_t index = 0; index < inst->NumArgs(); ++index)
-				node.SetArg(index, (*this)(inst->Arg(index)));
-			return finish(Value(&node));
 		}
-	};
-	const PredicateCloner ClonePredicate {
-	    program,    plan,          validator,       Clone,                 block_indices,
-	    predicates, uniform_control, capture_control_reads};
-	if (valid_blocks) plan.control_flow = ResourceControlFlow(program, block_indices, ClonePredicate);
-	if (!uniform_control) {
-		plan.control_flow.clear();
-		plan.control_phi_predecessors.clear();
-		auto first = std::next(plan.value_storage.begin(), control_value_count);
-		for (auto it = first; it != plan.value_storage.end(); ++it) it->Invalidate();
-		plan.value_storage.erase(first, plan.value_storage.end());
 	}
 	plan.uniform_fill = program.uniform_fill.fill.kind != UniformFillKind::None
 	    ? program.uniform_fill : AnalyzeUniformFill(program);
@@ -4185,16 +4211,22 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	}
 	snapshot.flattened_srt.insert(snapshot.flattened_srt.end(), runtime.call_words.begin(),
 	                              runtime.call_words.end());
-	std::vector<uint32_t> heap_words(program.info.images.size(), UINT32_MAX);
-	std::vector<uint8_t>  banked(program.info.images.size(), 0u);
-	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
-		const bool heap = ComputeHeapImage(program, i) && std::ranges::find(t_exact_heap_images, i) == t_exact_heap_images.end();
-		const bool bank = !heap && ComputeBankImage(program, i);
-		if ((!heap && !bank) || !ComputeImageViewable(program, i)) continue;
-		banked[i] = bank ? 1u : 0u;
-		if (!heap) continue;
-		heap_words[i] = static_cast<uint32_t>(snapshot.flattened_srt.size());
-		snapshot.flattened_srt.resize(snapshot.flattened_srt.size() + 3u, 0u);
+	std::vector<uint32_t> heap_words;
+	std::vector<uint8_t>  banked;
+	if (!program.info.images.empty()) {
+		heap_words.assign(program.info.images.size(), UINT32_MAX);
+		banked.assign(program.info.images.size(), 0u);
+		if (program.stage == ShaderType::Compute) {
+			for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+				const bool heap = ComputeHeapImage(program, i) && std::ranges::find(t_exact_heap_images, i) == t_exact_heap_images.end();
+				const bool bank = !heap && ComputeBankImage(program, i);
+				if ((!heap && !bank) || !ComputeImageViewable(program, i)) continue;
+				banked[i] = bank ? 1u : 0u;
+				if (!heap) continue;
+				heap_words[i] = static_cast<uint32_t>(snapshot.flattened_srt.size());
+				snapshot.flattened_srt.resize(snapshot.flattened_srt.size() + 3u, 0u);
+			}
+		}
 	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
