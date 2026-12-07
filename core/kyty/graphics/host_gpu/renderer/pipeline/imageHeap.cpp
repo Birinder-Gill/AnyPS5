@@ -67,6 +67,7 @@ constexpr uint32_t CrowdedCheckMs           = 250;
 constexpr uint64_t MaxCrowdedParkBytes      = uint64_t {1} << 30u;
 constexpr size_t   MaxCrowdedParks          = 4096;
 constexpr uint32_t ReleaseFrames            = 2;
+constexpr uint32_t ProbeScansBeforeIndex    = 8;
 constexpr uint32_t ReportReadsMs            = 10'000;
 constexpr uint64_t CostlyTickBarriers       = 2048;
 constexpr uint32_t MaxCostLines             = 400;
@@ -1650,7 +1651,7 @@ void ImageHeap::FlushRepends() {
 			const auto key_words = m_profiles[profile].r128 ? 4u : 8u;
 			const auto first     = view->shape.first / 4u;
 			const auto step      = view->shape.step / 4u;
-			if (view->probe_index_dirty && keys.size() <= 8u) {
+			if (view->probe_index_dirty && keys.size() <= 8u && view->probe_scans++ < ProbeScansBeforeIndex) {
 				if (keys.size() == 1u) {
 					const auto&    target_key = keys[0].second;
 					const uint32_t lead       = target_key[0];
@@ -1687,6 +1688,7 @@ void ImageHeap::FlushRepends() {
 				}
 				std::ranges::sort(view->probe_index, {}, &std::pair<uint32_t, uint32_t>::first);
 				view->probe_index_dirty = false;
+				view->probe_scans       = 0;
 			}
 			for (const auto& repended: keys) {
 				const uint32_t lead = repended.second[0];
@@ -1917,8 +1919,6 @@ void ImageHeap::RecordFills(CommandBuffer& buffer) {
 		}
 		view->full = false;
 		view->pending.clear();
-		view->probe_index.clear();
-		view->probe_index_dirty = true;
 	}
 	if (std::exchange(m_reads_clear, false)) m_reads->Fill(0u, m_reads_bytes, 0u);
 	if (std::exchange(m_null_clear, false)) m_null_slots->Fill(0u, m_null_slots->Size(), 0u);
