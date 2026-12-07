@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <set>
 
 namespace XmlDom {
 
@@ -40,7 +39,7 @@ private:
     std::uint8_t At(std::uint64_t index) const;
     std::uint64_t Index(std::uint64_t at) const;
     std::uint64_t PrologEnd() const;
-    std::uint64_t Search(std::uint64_t parent, std::uint64_t node, std::set<std::uint64_t>& seen) const;
+    std::uint64_t Search(std::uint64_t parent, std::uint64_t node) const;
     const char* String(const std::vector<std::uint8_t>& table, std::uint64_t position, std::uint64_t zeroed) const;
     const char* TextEntry(std::uint64_t index) const;
 
