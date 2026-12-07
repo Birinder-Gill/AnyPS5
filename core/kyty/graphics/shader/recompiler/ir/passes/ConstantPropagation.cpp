@@ -6,12 +6,16 @@
 #include <bit>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
+
+class FoldWorklist;
+thread_local FoldWorklist* g_active_worklist = nullptr;
 
 Value Arg(const Inst& inst, size_t index) {
 	return inst.Arg(index).Resolve();
@@ -21,9 +25,7 @@ bool IsImmediate(Value value, Type type) {
 	return value.IsImmediate() && value.GetType() == type;
 }
 
-void Replace(Inst& inst, Value value) {
-	inst.ReplaceUsesWith(value.Resolve());
-}
+void Replace(Inst& inst, Value value);
 
 bool HasOneUse(const Inst& inst) {
 	return std::ranges::count_if(inst.Uses(), [](const Use& use) {
@@ -76,7 +78,7 @@ public:
 		}
 	}
 
-	void QueueUsers(const std::vector<Use>& users) {
+	void QueueUsers(std::span<const Use> users) {
 		for (const auto& use: users) affected.push_back(use.user);
 	}
 
@@ -110,6 +112,13 @@ public:
 private:
 	std::vector<Inst*> affected;
 };
+
+void Replace(Inst& inst, Value value) {
+	if (g_active_worklist != nullptr && inst.HasUses()) {
+		g_active_worklist->QueueUsers(inst.Uses());
+	}
+	inst.ReplaceUsesWith(value.Resolve());
+}
 
 template <typename T>
 bool ReadImmediate(Value value, T& result) {
@@ -357,7 +366,6 @@ bool FoldReachablePhis(const BlockList& blocks, FoldWorklist& worklist) {
 	};
 	bool changed = false;
 	const auto fold = [&](Inst& phi, Value value) {
-		worklist.QueueUsers(phi.Uses());
 		Replace(phi, value);
 		changed = true;
 	};
@@ -1215,18 +1223,23 @@ private:
 
 void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	FoldWorklist worklist;
-	size_t       inst_count = 0;
+	struct WorklistGuard {
+		FoldWorklist* previous = g_active_worklist;
+		explicit WorklistGuard(FoldWorklist* active) { g_active_worklist = active; }
+		~WorklistGuard() { g_active_worklist = previous; }
+	} worklist_guard {&worklist};
+	size_t inst_count = 0;
 	for (auto* block: blocks) {
-		for (auto& inst: *block) {
-			inst.SetDefinition(0, 0u);
-			++inst_count;
-		}
+		inst_count += block->Instructions().size();
 	}
 	worklist.Reserve(inst_count + inst_count / 4u);
 	LaneMaskProjection mask_projection(worklist);
-	for (auto* block: blocks)
-		for (auto inst = block->begin(); inst != block->end(); ++inst) worklist.Register(inst);
-	std::vector<Use> users;
+	for (auto* block: blocks) {
+		for (auto inst = block->begin(); inst != block->end(); ++inst) {
+			inst->SetDefinition(0, 0u);
+			worklist.Register(inst);
+		}
+	}
 	const auto drain = [&] {
 		do {
 			for (size_t i = 0; i < worklist.pending.size(); ++i) {
@@ -1236,12 +1249,13 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 				auto*      inst                  = &*instruction;
 				const auto opcode                = inst->GetOpcode();
 				if (opcode == ValueOpcode::Identity || opcode == ValueOpcode::Void) continue;
-				users.assign(inst->Uses().begin(), inst->Uses().end());
 				bool operands_changed = false;
 				mask_projection.Fold(*inst, wave_size);
 				FoldInstruction(*inst->Parent(), instruction, worklist, &operands_changed);
-				if (opcode != inst->GetOpcode() || operands_changed) {
-					worklist.QueueUsers(users);
+				if (operands_changed) {
+					worklist.QueueUsers(inst->Uses());
+					worklist.Queue(index);
+				} else if (opcode != inst->GetOpcode()) {
 					worklist.Queue(index);
 				}
 			}
