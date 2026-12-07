@@ -21,6 +21,7 @@ struct Region {
     VirtualAddress End;
     std::vector<VirtualAddress> Edges;
     std::vector<VirtualAddress> Imports;
+    std::vector<VirtualAddress> Instructions;
     std::size_t InstructionCount = 0;
     std::size_t IndirectTransfers = 0;
     bool UnknownSegmentAccess = false;
@@ -33,7 +34,8 @@ bool endsFlow(Codegen::ControlFlowKind kind) {
 
 class Analyzer {
 public:
-    explicit Analyzer(const StrictReachabilityInput& input) : input(input) {
+    Analyzer(const StrictReachabilityInput& input, bool collectInstructionAddresses)
+        : input(input), collectInstructionAddresses(collectInstructionAddresses) {
         importSlots.assign(input.ImportSlots.begin(), input.ImportSlots.end());
         pointers.assign(input.Pointers.begin(), input.Pointers.end());
     }
@@ -75,6 +77,8 @@ public:
             pending.pop_back();
             const auto& region = regions[index];
             result.InstructionCount += region.InstructionCount;
+            if (collectInstructionAddresses)
+                result.Instructions.insert(region.Instructions.begin(), region.Instructions.end());
             result.ImportSlots.insert(region.Imports.begin(), region.Imports.end());
             unknownSegmentAccess |= region.UnknownSegmentAccess;
             result.IndirectTransfers += region.IndirectTransfers;
@@ -89,6 +93,7 @@ public:
 
 private:
     const StrictReachabilityInput& input;
+    bool collectInstructionAddresses;
     Codegen::X64InstructionDecoder decoder;
     std::vector<VirtualAddress> importSlots;
     std::vector<std::pair<VirtualAddress, VirtualAddress>> pointers;
@@ -153,11 +158,11 @@ private:
             const auto instruction = decode(address, end);
             address += instruction.Info.Length;
             if (endsFlow(instruction.Info.FlowKind)) {
-                regions.push_back(Region{regionBegin, address, {}, {}});
+                regions.push_back(Region{regionBegin, address, {}, {}, {}});
                 regionBegin = address;
             }
         }
-        if (regionBegin != end) regions.push_back(Region{regionBegin, end, {}, {}});
+        if (regionBegin != end) regions.push_back(Region{regionBegin, end, {}, {}, {}});
     }
 
     void buildRegions() {
@@ -170,7 +175,7 @@ private:
             if (function.Begin < previousEnd || function.End <= function.Begin || function.End > textEnd)
                 throw RelinkerException("Strict filter: invalid or overlapping function range", function.Begin);
             addGap(previousEnd, function.Begin);
-            Region region{function.Begin, function.End, {}, {}};
+            Region region{function.Begin, function.End, {}, {}, {}};
             region.Edges = function.ExtraTargets;
             regions.push_back(std::move(region));
             previousEnd = function.End;
@@ -194,6 +199,7 @@ private:
                 const auto next = address + info.Length;
                 const auto offset = static_cast<std::size_t>(address - input.TextVaddr);
                 ++region.InstructionCount;
+                if (collectInstructionAddresses) region.Instructions.push_back(address);
                 if (info.SegmentPrefix != 0 && info.HasMemoryOperand) region.UnknownSegmentAccess = true;
                 if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
                     if ((info.BranchDisp < 0 && next < static_cast<VirtualAddress>(-info.BranchDisp))
@@ -258,7 +264,11 @@ private:
 }
 
 StrictReachabilityResult AnalyzeStrictReachability(const StrictReachabilityInput& input) {
-    return Analyzer(input).Run();
+    return AnalyzeStrictReachability(input, true);
+}
+
+StrictReachabilityResult AnalyzeStrictReachability(const StrictReachabilityInput& input, bool collectInstructionAddresses) {
+    return Analyzer(input, collectInstructionAddresses).Run();
 }
 
 std::vector<VirtualAddress> ReadRelativeTableTargets(const std::vector<StrictDataRegion>& data, VirtualAddress base, VirtualAddress textVaddr, std::size_t textSize) {
