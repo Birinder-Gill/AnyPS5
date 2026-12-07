@@ -79,7 +79,7 @@ bool CopyGuestRange(std::uintptr_t destBase, std::uintptr_t sourceBase, std::siz
     if (size > std::numeric_limits<std::uintptr_t>::max() - sourceBase) return false;
     if (size > std::numeric_limits<std::uintptr_t>::max() - destBase) return false;
     ErrnoGuard errnoGuard;
-    std::array<std::uint8_t, 16384> chunk;
+    std::array<std::uint8_t, 4096> chunk;
     std::size_t offset = 0;
     while (offset < size) {
         const std::size_t batch = std::min(size - offset, chunk.size());
