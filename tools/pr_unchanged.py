@@ -15,10 +15,10 @@ MAX_FILES = 100
 WRITE_PAUSE = 1.0
 
 QUERY = """
-query($owner: String!, $name: String!, $after: String, $size: Int!) {
+query($owner: String!, $name: String!, $base: String!, $after: String, $size: Int!) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { target { ... on Commit { oid tree { oid } } } }
-    pullRequests(states: OPEN, baseRefName: "main", first: $size, after: $after) {
+    pullRequests(states: OPEN, baseRefName: $base, first: $size, after: $after) {
       pageInfo { hasNextPage endCursor }
       nodes {
         number
@@ -31,11 +31,11 @@ query($owner: String!, $name: String!, $after: String, $size: Int!) {
 """
 
 
-def comment(base):
-    return (f"{MARKER}\nMerging this pull request would not change `main`: GitHub's test merge of it into `main` at {base[:10]} "
-            "has the same files as that commit, and no file it touches has changed in `main` since, including its mode and type. Its changes look merged already, "
+def comment(base, target="main"):
+    return (f"{MARKER}\nMerging this pull request would not change `{target}`: GitHub's test merge of it into `{target}` at {base[:10]} "
+            f"has the same files as that commit, and no file it touches has changed in `{target}` since, including its mode and type. Its changes look merged already, "
             "possibly through another pull request. Nothing is closed automatically. Close it if it is superseded, or push what is "
-            f"still missing; the `{LABEL}` label goes away once merging would change `main` again.")
+            f"still missing; the `{LABEL}` label goes away once merging would change `{target}` again.")
 
 
 def listed(connection):
@@ -77,12 +77,12 @@ def pagination_cursor(connection, seen, label):
     return cursor
 
 
-def fetch(repo):
+def fetch(repo, base="main"):
     owner, name = repo.split("/", 1)
     prs, after, main = [], None, None
     seen = set()
     while True:
-        variables = {"owner": owner, "name": name, "size": PAGE_SIZE}
+        variables = {"owner": owner, "name": name, "base": base, "size": PAGE_SIZE}
         if after:
             variables["after"] = after
         data = graphql(QUERY, **variables)["repository"]
@@ -145,12 +145,13 @@ def main(argv=None):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Label open pull requests whose merge would not change main.")
+    parser = argparse.ArgumentParser(description="Label open pull requests whose merge would not change the base branch.")
     parser.add_argument("--dry-run", action="store_true", help="print the planned changes and write nothing")
+    parser.add_argument("--base", default="main", help="target base branch to query (default: main)")
     args = parser.parse_args(argv)
     try:
         repo = pr_labels.repository()
-        head, prs = fetch(repo)
+        head, prs = fetch(repo) if args.base == "main" else fetch(repo, args.base)
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, KeyError, TypeError, RecursionError) as error:
@@ -165,7 +166,8 @@ def main(argv=None):
                     pr_labels.gh("pr", "edit", str(pr["number"]), "-R", repo, "--add-label" if hit else "--remove-label", LABEL)
                     time.sleep(WRITE_PAUSE)
             if hit and not args.dry_run and not commented(repo, pr["number"]):
-                pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={comment(pr['base'])}")
+                text = comment(pr["base"]) if args.base == "main" else comment(pr["base"], args.base)
+                pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={text}")
                 print(f"commented on #{pr['number']}")
                 time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:
