@@ -20,6 +20,10 @@
 #include <string_view>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
 extern "C" int RunKytyGraphicsPipelineBinariesChild(const char* mode, const char* dir);
 
 namespace {
@@ -201,7 +205,8 @@ int runCmd(const std::string& cmd) {
 #ifdef _WIN32
     return std::system(('"' + cmd + '"').c_str());
 #else
-    return std::system(cmd.c_str());
+    const int status = std::system(cmd.c_str());
+    return status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
 }
 
