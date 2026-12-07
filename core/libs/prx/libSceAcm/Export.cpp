@@ -306,21 +306,21 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput(AcmBatchInfo* batch, std::uint32_t m
     constexpr std::size_t SmallOutputs = 16;
     std::array<AcmReverbFilter, SmallOutputs> stackFilters{};
     std::vector<AcmReverbFilter> heapFilters;
-    AcmReverbFilter* cachedFilters = stackFilters.data();
-    if (outputCount > SmallOutputs) {
-        heapFilters.resize(outputCount);
-        cachedFilters = heapFilters.data();
-    }
-    for (std::uint32_t base = 0; base < outputCount; base += 16) {
+    const bool useHeapFilters = outputCount > SmallOutputs;
+    for (std::uint32_t base = 0; base < outputCount;) {
         const std::uint32_t chunkCount = std::min<std::uint32_t>(16u, outputCount - base);
         std::array<const AcmReverbFilter*, 16> filterPtrs{};
         if (!GuestCopyIn_nid_no_patch(filterPtrs.data(), filters + base, chunkCount * sizeof(filterPtrs[0]))) return SCE_ACM_ERROR_BAD_POINTER;
+        if (useHeapFilters) heapFilters.resize(base + chunkCount);
+        AcmReverbFilter* chunkFilters = (useHeapFilters ? heapFilters.data() : stackFilters.data()) + base;
         for (std::uint32_t i = 0; i < chunkCount; ++i) {
-            if (!filterPtrs[i] || !loadGuest(cachedFilters[base + i], filterPtrs[i]) || cachedFilters[base + i].blockCount == 0) {
+            if (!filterPtrs[i] || !loadGuest(chunkFilters[i], filterPtrs[i]) || chunkFilters[i].blockCount == 0) {
                 return SCE_ACM_ERROR_BAD_POINTER;
             }
         }
+        base += chunkCount;
     }
+    const AcmReverbFilter* cachedFilters = useHeapFilters ? heapFilters.data() : stackFilters.data();
     const auto blockCount = source.blockCount;
     if (!source.history || blockCount == 0) return SCE_ACM_ERROR_BAD_POINTER;
     if (source.availableBlocks != 0 && source.currentBlock != 0 && source.currentBlock > blockCount) return SCE_ACM_ERROR_BAD_POINTER;
