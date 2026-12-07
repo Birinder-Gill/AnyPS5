@@ -10,7 +10,6 @@ import base_ref
 
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
-EXTRA_BASES = ("refs/remotes/upstream/AnyKyty", "refs/remotes/origin/AnyKyty", "refs/heads/AnyKyty")
 
 
 def git(repo, *args, check=True):
@@ -45,12 +44,11 @@ def resolve_base(repo, name):
         candidates = (name,)
     else:
         head_target = remote_default_base(repo)
-        all_defaults = (*BASES, *EXTRA_BASES)
-        candidates = (head_target, *(c for c in all_defaults if c != head_target)) if head_target else all_defaults
+        candidates = (head_target, *(c for c in BASES if c != head_target)) if head_target else BASES
     for candidate in candidates:
         if git(repo, "rev-parse", "--verify", "--quiet", f"{candidate}^0", check=False).returncode == 0:
             return candidate
-    raise RuntimeError(f"no base ref found ({name or ', '.join((*BASES, *EXTRA_BASES))}); fetch the upstream remote first")
+    raise RuntimeError(f"no base ref found ({name or ', '.join(BASES)}); fetch the upstream remote first")
 
 
 def git_version(repo):
@@ -156,7 +154,7 @@ def main(argv=None):
                     if remote in remotes:
                         fetch(target)
                         fetched = True
-                for candidate in () if fetched else (*BASES, *EXTRA_BASES):
+                for candidate in () if fetched else BASES:
                     if not candidate.startswith("refs/remotes/"):
                         continue
                     remote, _, branch = candidate.removeprefix("refs/remotes/").partition("/")
