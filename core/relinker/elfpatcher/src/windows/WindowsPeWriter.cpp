@@ -11,7 +11,22 @@ std::vector<std::uint8_t> WindowsPeWriter::Write(const std::vector<PeSection>& s
     constexpr std::size_t sectionTable = optionalOffset + 240;
     if (sections.empty() || sections.size() > 96 || sectionTable + sections.size() * 40 > LoadRva)
         throw Domain::RelinkerException("Invalid PE section count");
-    std::vector<std::uint8_t> result(LoadRva);
+    std::array<std::size_t, 96> initializedSizes{};
+    std::uint32_t totalRawEnd = LoadRva;
+    std::uint32_t previewEndRva = LoadRva;
+    for (std::size_t index = 0; index < sections.size(); ++index) {
+        const auto& section = sections[index];
+        if (section.Name.empty() || section.Name.size() > 8 || section.MemorySize() == 0 || section.Rva != previewEndRva)
+            throw Domain::RelinkerException("Invalid PE section layout: " + section.Name, section.Rva);
+        const auto initialized = static_cast<std::size_t>(std::find_if(section.Data.rbegin(), section.Data.rend(), [](const std::uint8_t value) { return value != 0; }).base() - section.Data.begin());
+        initializedSizes[index] = initialized;
+        const auto rawSize = Io::AlignUp(CheckedRva(initialized), FileAlignment);
+        totalRawEnd = CheckedRva(static_cast<std::uint64_t>(totalRawEnd) + rawSize);
+        previewEndRva = AlignRva(section.Rva + section.MemorySize());
+    }
+    std::vector<std::uint8_t> result;
+    result.reserve(totalRawEnd);
+    result.resize(LoadRva);
     Io::WriteU16(result, 0, 0x5a4d);
     Io::WriteU32(result, 0x3c, peOffset);
     Io::WriteU32(result, peOffset, 0x4550);
@@ -44,9 +59,7 @@ std::vector<std::uint8_t> WindowsPeWriter::Write(const std::vector<PeSection>& s
     bool foundEntry = false;
     for (std::size_t index = 0; index < sections.size(); ++index) {
         const auto& section = sections[index];
-        if (section.Name.empty() || section.Name.size() > 8 || section.MemorySize() == 0 || section.Rva != endRva)
-            throw Domain::RelinkerException("Invalid PE section layout: " + section.Name, section.Rva);
-        const auto initialized = static_cast<std::size_t>(std::find_if(section.Data.rbegin(), section.Data.rend(), [](const std::uint8_t value) { return value != 0; }).base() - section.Data.begin());
+        const auto initialized = initializedSizes[index];
         const auto rawSize = Io::AlignUp(CheckedRva(initialized), FileAlignment);
         const auto rawOffset = rawSize == 0 ? 0u : CheckedRva(result.size());
         const auto header = sectionTable + index * 40;
