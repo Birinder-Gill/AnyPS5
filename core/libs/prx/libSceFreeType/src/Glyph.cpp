@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -67,14 +68,14 @@ FT_Bitmap Bitmap(const GuestBitmap& bitmap) {
 
 struct Outline {
     FT_Outline native{};
-    std::vector<FT_Vector> points;
+    SmallBuffer<FT_Vector, 128> points;
 
     Outline(const GuestOutline& outline, const char* function) {
         native = {Count<decltype(native.n_contours)>(outline.n_contours, function), Count<decltype(native.n_points)>(outline.n_points, function), nullptr,
                   reinterpret_cast<decltype(native.tags)>(outline.tags), reinterpret_cast<decltype(native.contours)>(outline.contours), outline.flags};
         if (outline.n_contours > outline.n_points) return;
-        points.resize(outline.n_points);
-        native.points = points.empty() ? nullptr : points.data();
+        points.Resize(outline.n_points);
+        native.points = points.Data();
     }
 };
 
