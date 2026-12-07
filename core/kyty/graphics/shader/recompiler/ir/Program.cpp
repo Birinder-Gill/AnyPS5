@@ -273,6 +273,59 @@ struct FlatU32Set {
 	}
 };
 
+struct ValidateOpcodeMeta {
+	std::array<Type, 16> arg_types {};
+	AddressOpcodeInfo    address_info {};
+	ImageOpcodeInfo      image_info {};
+	uint16_t             num_args             = 0u;
+	uint8_t              buffer_components    = 0u;
+	BufferAccess         buffer_access        = BufferAccess::None;
+	uint8_t              shared_components    = 0u;
+	uint8_t              composite_components = 0u;
+	bool                 is_register_pseudo   = false;
+	bool                 fixed_signature      = false;
+	bool                 has_special_check    = false;
+};
+
+const auto& GetValidateOpcodeTable() {
+	static const auto table = [] {
+		constexpr size_t OpcodeCount = static_cast<size_t>(ValueOpcode::Count);
+		std::array<ValidateOpcodeMeta, OpcodeCount> result {};
+		for (size_t i = 0; i < OpcodeCount; ++i) {
+			const auto op             = static_cast<ValueOpcode>(i);
+			auto&      m              = result[i];
+			m.is_register_pseudo      = IsRegisterStatePseudo(op);
+			m.fixed_signature         = op != ValueOpcode::Phi && op != ValueOpcode::Identity;
+			if (m.fixed_signature) {
+				const size_t n = NumArgsOf(op);
+				m.num_args     = static_cast<uint16_t>(n);
+				const size_t k = std::min(n, m.arg_types.size());
+				for (size_t a = 0; a < k; ++a) {
+					m.arg_types[a] = ArgTypeOf(op, a);
+				}
+			}
+			m.address_info         = AddressOpcodeInfoOf(op);
+			m.buffer_components    = static_cast<uint8_t>(BufferComponentCount(op));
+			m.buffer_access        = BufferAccessOf(op);
+			m.shared_components    = static_cast<uint8_t>(SharedComponentCount(op));
+			m.image_info           = ImageOpcodeInfoOf(op);
+			switch (op) {
+				case ValueOpcode::CompositeExtractU64:
+				case ValueOpcode::CompositeExtractU32x2: m.composite_components = 2u; break;
+				case ValueOpcode::CompositeExtractU32x3: m.composite_components = 3u; break;
+				case ValueOpcode::CompositeExtractU32x4: m.composite_components = 4u; break;
+				default: break;
+			}
+			m.has_special_check = m.is_register_pseudo || op == ValueOpcode::ReadConstBuffer ||
+			                      m.address_info.access != AddressAccess::None || m.buffer_components != 0u ||
+			                      m.shared_components != 0u || m.image_info.access != ImageAccess::None ||
+			                      op == ValueOpcode::SetAttribute || m.composite_components != 0u;
+		}
+		return result;
+	}();
+	return table;
+}
+
 struct InstMeta {
 	uint32_t id;
 	uint32_t position;
@@ -286,6 +339,11 @@ struct ValidateScratch {
 	struct TourFrame {
 		uint32_t node;
 		uint32_t next_child;
+	};
+	struct DomCheck {
+		const Block* def_parent;
+		uint32_t     target_idx;
+		uint8_t      kind;
 	};
 
 	FlatPtrMap<Block, uint32_t>                 block_indices;
@@ -301,7 +359,8 @@ struct ValidateScratch {
 	std::vector<uint32_t>                       high_fanout_forward_uses;
 	std::vector<uint32_t>                       high_fanout_defs;
 	std::vector<std::pair<const Inst*, size_t>> seen_uses;
-	std::unordered_set<uint32_t>                indirect_values;
+	FlatU32Set                                  indirect_values;
+	std::vector<DomCheck>                       dom_checks;
 	std::vector<uint32_t>                       rpo_order;
 	std::vector<uint8_t>                        visited;
 	std::vector<DfsFrame>                       dfs_stack;
@@ -623,6 +682,9 @@ void ValidateProgram(const Program& program) {
 	auto& high_fanout_forward_uses = scratch.high_fanout_forward_uses;
 	auto& high_fanout_defs         = scratch.high_fanout_defs;
 	auto& indirect_values          = scratch.indirect_values;
+	auto& dom_checks               = scratch.dom_checks;
+	dom_checks.clear();
+	const auto& opcode_table = GetValidateOpcodeTable();
 
 	for (size_t block_index = 0; block_index < block_count; block_index++) {
 		if (++scratch.block_gen == 0u) {
@@ -709,12 +771,12 @@ void ValidateProgram(const Program& program) {
 				if (!validate_control_value(block->indirect_target, Type::U32)) {
 					return Fail("value IR indirect branch selector is invalid");
 				}
-				indirect_values.clear();
-				if (indirect_values.bucket_count() < terminator.cases.size()) {
-					indirect_values.reserve(terminator.cases.size());
-				}
+				indirect_values.Reset(terminator.cases.size());
+				bool has_max_indirect = false;
 				for (const auto& branch: terminator.cases) {
-					if (!indirect_values.insert(branch.value).second) {
+					const bool inserted = branch.value == UINT32_MAX ? !std::exchange(has_max_indirect, true)
+					                                                 : indirect_values.Insert(branch.value);
+					if (!inserted) {
 						return Fail("value IR indirect selector value is duplicated");
 					}
 					if (!add_target(branch.target)) {
@@ -736,19 +798,24 @@ void ValidateProgram(const Program& program) {
 			return Fail("value IR terminator and successor graph disagree");
 		}
 
-		bool saw_non_phi = false;
+		bool     saw_non_phi = false;
+		uint32_t inst_pos    = 0u;
 		for (const auto& inst: *block) {
 			if (inst.Parent() != block) {
 				return Fail("value IR instruction has the wrong parent block");
 			}
-			if (inst.GetOpcode() == ValueOpcode::Phi) {
+			const auto  op       = inst.GetOpcode();
+			const auto& op_meta  = opcode_table[static_cast<size_t>(op)];
+			const auto  num_args = inst.NumArgs();
+			const bool  is_phi   = op == ValueOpcode::Phi;
+			if (is_phi) {
 				if (saw_non_phi) {
 					return Fail("value IR Phi appears after a non-Phi instruction");
 				}
-				if (inst.NumPhiBlocks() != inst.NumArgs()) {
+				if (inst.NumPhiBlocks() != num_args) {
 					return Fail("value IR Phi parent table is inconsistent");
 				}
-				if (inst.NumArgs() == 0) {
+				if (num_args == 0) {
 					return Fail("value IR Phi has no incoming values");
 				}
 				if (++scratch.phi_gen == 0u) {
@@ -756,7 +823,7 @@ void ValidateProgram(const Program& program) {
 					scratch.phi_gen = 1u;
 				}
 				const uint32_t phi_gen = scratch.phi_gen;
-				for (size_t arg_index = 0; arg_index < inst.NumArgs(); arg_index++) {
+				for (size_t arg_index = 0; arg_index < num_args; arg_index++) {
 					const auto* predecessor = inst.PhiBlock(arg_index);
 					const auto* pred_idx    = block_indices.Find(predecessor);
 					if (predecessor == nullptr || pred_idx == nullptr ||
@@ -771,187 +838,185 @@ void ValidateProgram(const Program& program) {
 						return Fail("value IR Phi incoming type does not match its result");
 					}
 				}
-				if (inst.NumArgs() != pred_count) {
+				if (num_args != pred_count) {
 					return Fail("value IR Phi does not cover every predecessor");
 				}
 			} else {
 				saw_non_phi = true;
 			}
-			if (IsRegisterStatePseudo(inst.GetOpcode())) {
+			if (op_meta.is_register_pseudo) {
 				return Fail(fmt::format("register-state pseudo {} survived SSA rewrite",
-				                        ValueOpcodeName(inst.GetOpcode())));
+				                        ValueOpcodeName(op)));
 			}
-			if (inst.GetOpcode() != ValueOpcode::Phi && inst.GetOpcode() != ValueOpcode::Identity &&
-			    inst.GetType() == Type::Opaque) {
+			const bool fixed_signature = op_meta.fixed_signature;
+			if (fixed_signature && inst.GetType() == Type::Opaque) {
 				return Fail(fmt::format("untyped opcode {} survived translation",
-				                        ValueOpcodeName(inst.GetOpcode())));
+				                        ValueOpcodeName(op)));
 			}
-			const bool fixed_signature =
-			    inst.GetOpcode() != ValueOpcode::Phi && inst.GetOpcode() != ValueOpcode::Identity;
-			if (fixed_signature && inst.NumArgs() != NumArgsOf(inst.GetOpcode())) {
+			if (fixed_signature && num_args != op_meta.num_args) {
 				return Fail(fmt::format("{} has {} arguments, expected {}",
-				                        ValueOpcodeName(inst.GetOpcode()), inst.NumArgs(),
-				                        NumArgsOf(inst.GetOpcode())));
+				                        ValueOpcodeName(op), num_args,
+				                        op_meta.num_args));
 			}
-			if (inst.GetOpcode() == ValueOpcode::ReadConstBuffer) {
-				const auto memory_index = inst.Flags<MemoryFlags>().index;
-				if (memory_index >= program.memory_info.size()) {
-					return Fail(fmt::format("{} has an invalid memory-info index",
-					                        ValueOpcodeName(inst.GetOpcode())));
+			if (op_meta.has_special_check) {
+				if (op == ValueOpcode::ReadConstBuffer) {
+					const auto memory_index = inst.Flags<MemoryFlags>().index;
+					if (memory_index >= program.memory_info.size()) {
+						return Fail(fmt::format("{} has an invalid memory-info index",
+						                        ValueOpcodeName(op)));
+					}
+					const auto& memory = program.memory_info[memory_index];
+					if (memory.kind != ResourceKind::ScalarBuffer &&
+					    memory.kind != ResourceKind::IndirectBuffer) {
+						return Fail(fmt::format("{} has an invalid scalar-memory resource kind",
+						                        ValueOpcodeName(op)));
+					}
+					const bool valid_group_width =
+					    memory.component_count == 1u || memory.component_count == 2u ||
+					    memory.component_count == 4u || memory.component_count == 8u ||
+					    memory.component_count == 16u;
+					if (memory.data_bits != 32u || memory.data_dwords != 1u || !valid_group_width ||
+					    memory.component_index >= memory.component_count) {
+						return Fail(fmt::format("{} has inconsistent scalar-memory metadata",
+						                        ValueOpcodeName(op)));
+					}
 				}
-				const auto& memory = program.memory_info[memory_index];
-				if (memory.kind != ResourceKind::ScalarBuffer &&
-				    memory.kind != ResourceKind::IndirectBuffer) {
-					return Fail(fmt::format("{} has an invalid scalar-memory resource kind",
-					                        ValueOpcodeName(inst.GetOpcode())));
+				const auto& address_info = op_meta.address_info;
+				if (address_info.access != AddressAccess::None) {
+					const auto memory_index = inst.Flags<MemoryFlags>().index;
+					if (memory_index >= program.memory_info.size()) {
+						return Fail(fmt::format("{} has an invalid memory-info index",
+						                        ValueOpcodeName(op)));
+					}
+					const auto& memory = program.memory_info[memory_index];
+					if (!IsAddressResourceKind(memory.kind) ||
+					    (memory.kind == ResourceKind::ScalarAddress &&
+					     op != ValueOpcode::LoadAddressU32)) {
+						return Fail(fmt::format("{} has an invalid address resource kind",
+						                        ValueOpcodeName(op)));
+					}
+					const bool scalar_address = memory.kind == ResourceKind::ScalarAddress;
+					const bool valid_group_width =
+					    scalar_address
+					        ? memory.component_count == 1u || memory.component_count == 2u ||
+					              memory.component_count == 4u || memory.component_count == 8u ||
+					              memory.component_count == 16u
+					        : memory.component_count >= 1u && memory.component_count <= 4u;
+					if (memory.data_bits != address_info.data_bits || memory.data_dwords != 1u ||
+					    !valid_group_width || memory.component_index >= memory.component_count ||
+					    memory.sampler != 0u) {
+						return Fail(fmt::format("{} has inconsistent address-memory metadata",
+						                        ValueOpcodeName(op)));
+					}
 				}
-				const bool valid_group_width =
-				    memory.component_count == 1u || memory.component_count == 2u ||
-				    memory.component_count == 4u || memory.component_count == 8u ||
-				    memory.component_count == 16u;
-				if (memory.data_bits != 32u || memory.data_dwords != 1u || !valid_group_width ||
-				    memory.component_index >= memory.component_count) {
-					return Fail(fmt::format("{} has inconsistent scalar-memory metadata",
-					                        ValueOpcodeName(inst.GetOpcode())));
+				const auto buffer_components = op_meta.buffer_components;
+				if (buffer_components != 0u) {
+					const auto memory_index = inst.Flags<MemoryFlags>().index;
+					if (memory_index >= program.memory_info.size()) {
+						return Fail(fmt::format("{} has an invalid memory-info index",
+						                        ValueOpcodeName(op)));
+					}
+					const auto& memory = program.memory_info[memory_index];
+					const bool  vector_buffer = memory.kind == ResourceKind::Buffer ||
+					                            memory.kind == ResourceKind::IndirectBuffer;
+					if (!vector_buffer && memory.kind != ResourceKind::ScalarBuffer) {
+						return Fail(fmt::format("{} has a non-buffer resource kind",
+						                        ValueOpcodeName(op)));
+					}
+					if (memory.kind == ResourceKind::IndirectBuffer &&
+					    !memory.SupportsIndirectBufferAccess(op)) {
+						return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
+						            "or 32-bit formatted (including typed) load, a raw 8/16-bit or DWORD store, a 32-bit formatted "
+						            "(including typed) store or a raw 32-bit integer atomic");
+					}
+					const auto access = op_meta.buffer_access;
+					const bool packed_formatted =
+					    (access == BufferAccess::Read || access == BufferAccess::Write) && memory.formatted &&
+					    memory.data_bits == 16u && (memory.component_count + 1u) / 2u == buffer_components;
+					if (buffer_components > 1u &&
+					    (!vector_buffer || (memory.data_bits != 32u && !packed_formatted) ||
+					     memory.data_dwords != buffer_components || memory.component_index != 0u)) {
+						return Fail(fmt::format("{} has inconsistent native-wide metadata",
+						                        ValueOpcodeName(op)));
+					}
+					if (buffer_components == 1u &&
+					    (op == ValueOpcode::LoadBufferU32 ||
+					     op == ValueOpcode::StoreBufferU32) &&
+					    memory.data_dwords != 1u) {
+						return Fail(fmt::format("{} retains scalar-sibling width metadata",
+						                        ValueOpcodeName(op)));
+					}
+				}
+				const auto shared_components = op_meta.shared_components;
+				if (shared_components != 0u) {
+					const auto memory_index = inst.Flags<MemoryFlags>().index;
+					if (memory_index >= program.memory_info.size()) {
+						return Fail(fmt::format("{} has an invalid memory-info index",
+						                        ValueOpcodeName(op)));
+					}
+					const auto& memory = program.memory_info[memory_index];
+					if ((memory.kind != ResourceKind::Lds && memory.kind != ResourceKind::Gds) ||
+					    memory.resource != 0u || memory.sampler != 0u || memory.component_count == 0u ||
+					    memory.component_index >= memory.component_count) {
+						return Fail(fmt::format("{} has invalid shared-memory metadata",
+						                        ValueOpcodeName(op)));
+					}
+					uint32_t expected_bits = 32u;
+					if (op == ValueOpcode::LoadSharedU8 ||
+					    op == ValueOpcode::WriteSharedU8) {
+						expected_bits = 8u;
+					} else if (op == ValueOpcode::LoadSharedU16 ||
+					           op == ValueOpcode::WriteSharedU16) {
+						expected_bits = 16u;
+					}
+					if (memory.data_bits != expected_bits || memory.data_dwords != shared_components ||
+					    (shared_components > 1u && memory.component_index != 0u)) {
+						return Fail(fmt::format("{} has inconsistent shared-memory width",
+						                        ValueOpcodeName(op)));
+					}
+				}
+				const auto& image_info = op_meta.image_info;
+				if (image_info.access != ImageAccess::None) {
+					const auto memory_index = inst.Flags<MemoryFlags>().index;
+					if (memory_index >= program.memory_info.size()) {
+						return Fail(fmt::format("{} has an invalid memory-info index",
+						                        ValueOpcodeName(op)));
+					}
+					const auto& memory = program.memory_info[memory_index];
+					if (memory.kind != ResourceKind::Image ||
+					    image_info.resource_class == ImageResourceClass::None) {
+						return Fail(fmt::format("{} has invalid image-memory metadata",
+						                        ValueOpcodeName(op)));
+					}
+				}
+				if (op == ValueOpcode::SetAttribute &&
+				    inst.Flags<ExportFlags>().index >= program.export_info.size()) {
+					return Fail("SetAttribute has an invalid export-info index");
+				}
+				const uint32_t composite_components = op_meta.composite_components;
+				if (composite_components != 0u &&
+				    (!inst.Arg(1).IsImmediate() || inst.Arg(1).GetType() != Type::U32 ||
+				     inst.Arg(1).U32() >= composite_components)) {
+					return Fail(fmt::format("{} has an invalid component index",
+					                        ValueOpcodeName(op)));
 				}
 			}
-			const auto address_info = AddressOpcodeInfoOf(inst.GetOpcode());
-			if (address_info.access != AddressAccess::None) {
-				const auto memory_index = inst.Flags<MemoryFlags>().index;
-				if (memory_index >= program.memory_info.size()) {
-					return Fail(fmt::format("{} has an invalid memory-info index",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-				const auto& memory = program.memory_info[memory_index];
-				if (!IsAddressResourceKind(memory.kind) ||
-				    (memory.kind == ResourceKind::ScalarAddress &&
-				     inst.GetOpcode() != ValueOpcode::LoadAddressU32)) {
-					return Fail(fmt::format("{} has an invalid address resource kind",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-				const bool scalar_address = memory.kind == ResourceKind::ScalarAddress;
-				const bool valid_group_width =
-				    scalar_address
-				        ? memory.component_count == 1u || memory.component_count == 2u ||
-				              memory.component_count == 4u || memory.component_count == 8u ||
-				              memory.component_count == 16u
-				        : memory.component_count >= 1u && memory.component_count <= 4u;
-				if (memory.data_bits != address_info.data_bits || memory.data_dwords != 1u ||
-				    !valid_group_width || memory.component_index >= memory.component_count ||
-				    memory.sampler != 0u) {
-					return Fail(fmt::format("{} has inconsistent address-memory metadata",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-			}
-			const auto buffer_components = BufferComponentCount(inst.GetOpcode());
-			if (buffer_components != 0u) {
-				const auto memory_index = inst.Flags<MemoryFlags>().index;
-				if (memory_index >= program.memory_info.size()) {
-					return Fail(fmt::format("{} has an invalid memory-info index",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-				const auto& memory = program.memory_info[memory_index];
-				const bool  vector_buffer = memory.kind == ResourceKind::Buffer ||
-				                            memory.kind == ResourceKind::IndirectBuffer;
-				if (!vector_buffer && memory.kind != ResourceKind::ScalarBuffer) {
-					return Fail(fmt::format("{} has a non-buffer resource kind",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-				if (memory.kind == ResourceKind::IndirectBuffer &&
-				    !memory.SupportsIndirectBufferAccess(inst.GetOpcode())) {
-					return Fail("indirect buffer requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, "
-					            "or 32-bit formatted (including typed) load, a raw 8/16-bit or DWORD store, a 32-bit formatted "
-					            "(including typed) store or a raw 32-bit integer atomic");
-				}
-				const auto access = BufferAccessOf(inst.GetOpcode());
-				const bool packed_formatted =
-				    (access == BufferAccess::Read || access == BufferAccess::Write) && memory.formatted &&
-				    memory.data_bits == 16u && (memory.component_count + 1u) / 2u == buffer_components;
-				if (buffer_components > 1u &&
-				    (!vector_buffer || (memory.data_bits != 32u && !packed_formatted) ||
-				     memory.data_dwords != buffer_components || memory.component_index != 0u)) {
-					return Fail(fmt::format("{} has inconsistent native-wide metadata",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-				if (buffer_components == 1u &&
-				    (inst.GetOpcode() == ValueOpcode::LoadBufferU32 ||
-				     inst.GetOpcode() == ValueOpcode::StoreBufferU32) &&
-				    memory.data_dwords != 1u) {
-					return Fail(fmt::format("{} retains scalar-sibling width metadata",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-			}
-			const auto shared_components = SharedComponentCount(inst.GetOpcode());
-			if (shared_components != 0u) {
-				const auto memory_index = inst.Flags<MemoryFlags>().index;
-				if (memory_index >= program.memory_info.size()) {
-					return Fail(fmt::format("{} has an invalid memory-info index",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-				const auto& memory = program.memory_info[memory_index];
-				if ((memory.kind != ResourceKind::Lds && memory.kind != ResourceKind::Gds) ||
-				    memory.resource != 0u || memory.sampler != 0u || memory.component_count == 0u ||
-				    memory.component_index >= memory.component_count) {
-					return Fail(fmt::format("{} has invalid shared-memory metadata",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-				uint32_t expected_bits = 32u;
-				if (inst.GetOpcode() == ValueOpcode::LoadSharedU8 ||
-				    inst.GetOpcode() == ValueOpcode::WriteSharedU8) {
-					expected_bits = 8u;
-				} else if (inst.GetOpcode() == ValueOpcode::LoadSharedU16 ||
-				           inst.GetOpcode() == ValueOpcode::WriteSharedU16) {
-					expected_bits = 16u;
-				}
-				if (memory.data_bits != expected_bits || memory.data_dwords != shared_components ||
-				    (shared_components > 1u && memory.component_index != 0u)) {
-					return Fail(fmt::format("{} has inconsistent shared-memory width",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-			}
-			const auto image_info = ImageOpcodeInfoOf(inst.GetOpcode());
-			if (image_info.access != ImageAccess::None) {
-				const auto memory_index = inst.Flags<MemoryFlags>().index;
-				if (memory_index >= program.memory_info.size()) {
-					return Fail(fmt::format("{} has an invalid memory-info index",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-				const auto& memory = program.memory_info[memory_index];
-				if (memory.kind != ResourceKind::Image ||
-				    image_info.resource_class == ImageResourceClass::None) {
-					return Fail(fmt::format("{} has invalid image-memory metadata",
-					                        ValueOpcodeName(inst.GetOpcode())));
-				}
-			}
-			if (inst.GetOpcode() == ValueOpcode::SetAttribute &&
-			    inst.Flags<ExportFlags>().index >= program.export_info.size()) {
-				return Fail("SetAttribute has an invalid export-info index");
-			}
-			uint32_t composite_components = 0u;
-			switch (inst.GetOpcode()) {
-				case ValueOpcode::CompositeExtractU64: composite_components = 2u; break;
-				case ValueOpcode::CompositeExtractU32x2: composite_components = 2u; break;
-				case ValueOpcode::CompositeExtractU32x3: composite_components = 3u; break;
-				case ValueOpcode::CompositeExtractU32x4: composite_components = 4u; break;
-				default: break;
-			}
-			if (composite_components != 0u &&
-			    (!inst.Arg(1).IsImmediate() || inst.Arg(1).GetType() != Type::U32 ||
-			     inst.Arg(1).U32() >= composite_components)) {
-				return Fail(fmt::format("{} has an invalid component index",
-				                        ValueOpcodeName(inst.GetOpcode())));
-			}
-			for (size_t arg_index = 0; arg_index < inst.NumArgs(); arg_index++) {
+			for (size_t arg_index = 0; arg_index < num_args; arg_index++) {
 				const auto arg = inst.Arg(arg_index);
 				if (arg.IsEmpty()) {
 					return Fail(
-					    fmt::format("{} has an empty argument", ValueOpcodeName(inst.GetOpcode())));
+					    fmt::format("{} has an empty argument", ValueOpcodeName(op)));
 				}
-				if (fixed_signature && arg.GetType() != ArgTypeOf(inst.GetOpcode(), arg_index)) {
-					return Fail(fmt::format("{} argument {} has type {}, expected {}",
-					                        ValueOpcodeName(inst.GetOpcode()), arg_index,
-					                        TypeName(arg.GetType()),
-					                        TypeName(ArgTypeOf(inst.GetOpcode(), arg_index))));
+				if (fixed_signature) {
+					const Type expected_type = arg_index < op_meta.arg_types.size()
+					                               ? op_meta.arg_types[arg_index]
+					                               : ArgTypeOf(op, arg_index);
+					if (arg.GetType() != expected_type) {
+						return Fail(fmt::format("{} argument {} has type {}, expected {}",
+						                        ValueOpcodeName(op), arg_index,
+						                        TypeName(arg.GetType()),
+						                        TypeName(expected_type)));
+					}
 				}
 				if (const auto* definition = arg.TryInstruction(); definition != nullptr) {
 					const auto* def_meta = instruction_map.Find(definition);
@@ -965,7 +1030,7 @@ void ValidateProgram(const Program& program) {
 						});
 						if (use == uses.end()) {
 							return Fail(fmt::format("{} argument {} is absent from {} reverse uses",
-							                        ValueOpcodeName(inst.GetOpcode()), arg_index,
+							                        ValueOpcodeName(op), arg_index,
 							                        ValueOpcodeName(definition->GetOpcode())));
 						}
 					} else {
@@ -976,7 +1041,31 @@ void ValidateProgram(const Program& program) {
 							high_fanout_defs.push_back(def_meta->id);
 						}
 					}
+					const auto* def_parent = definition->Parent();
+					if (is_phi) {
+						const auto* predecessor = inst.PhiBlock(arg_index);
+						if (def_parent != predecessor) {
+							dom_checks.push_back({def_parent, *block_indices.Find(predecessor), 2u});
+						}
+					} else if (def_parent == block) {
+						if (def_meta->position >= inst_pos) {
+							dom_checks.push_back({nullptr, 0u, 0u});
+						}
+					} else {
+						dom_checks.push_back({def_parent, static_cast<uint32_t>(block_index), 1u});
+					}
 				}
+			}
+			++inst_pos;
+		}
+		if (!block->condition.IsEmpty()) {
+			if (const auto* def = block->condition.TryInstruction(); def != nullptr && def->Parent() != block) {
+				dom_checks.push_back({def->Parent(), static_cast<uint32_t>(block_index), 3u});
+			}
+		}
+		if (!block->indirect_target.IsEmpty()) {
+			if (const auto* def = block->indirect_target.TryInstruction(); def != nullptr && def->Parent() != block) {
+				dom_checks.push_back({def->Parent(), static_cast<uint32_t>(block_index), 4u});
 			}
 		}
 	}
@@ -1014,6 +1103,21 @@ void ValidateProgram(const Program& program) {
 			}
 		}
 		scratch.ClearFanoutCounts();
+	}
+
+	if (block_count == 1u) {
+		for (const auto& check: dom_checks) {
+			if (check.kind == 0u) {
+				return Fail("value IR instruction uses a same-block definition before it");
+			}
+			if (check.kind == 3u) {
+				return Fail("value IR branch condition definition does not dominate its use");
+			}
+			if (check.kind == 4u) {
+				return Fail("value IR indirect selector definition does not dominate its use");
+			}
+		}
+		return;
 	}
 
 	auto& rpo_order = scratch.rpo_order;
@@ -1160,14 +1264,6 @@ void ValidateProgram(const Program& program) {
 		return block_dom_in[def_idx] <= block_dom_in[use_idx] &&
 		       block_dom_in[use_idx] < block_dom_out[def_idx];
 	};
-	const auto control_dominates = [&](Value value, const Block* use_block, uint32_t use_idx) {
-		const auto* definition = value.TryInstruction();
-		if (definition == nullptr || definition->Parent() == use_block) {
-			return true;
-		}
-		const auto* def_idx = block_indices.Find(definition->Parent());
-		return def_idx != nullptr && dominates_idx(*def_idx, use_idx);
-	};
 
 	const Block* last_parent     = nullptr;
 	uint32_t     last_parent_idx = 0u;
@@ -1180,41 +1276,35 @@ void ValidateProgram(const Program& program) {
 		return last_parent_idx;
 	};
 
-	for (size_t block_index = 0; block_index < block_count; block_index++) {
-		const uint32_t use_idx  = static_cast<uint32_t>(block_index);
-		const auto*    block    = program.blocks[block_index];
-		uint32_t       inst_pos = 0u;
-		for (const auto& inst: *block) {
-			const bool is_phi = inst.GetOpcode() == ValueOpcode::Phi;
-			for (size_t arg_index = 0; arg_index < inst.NumArgs(); arg_index++) {
-				const auto* definition = inst.Arg(arg_index).TryInstruction();
-				if (definition == nullptr) {
-					continue;
-				}
-				const auto* def_parent = definition->Parent();
-				if (is_phi) {
-					const auto* predecessor = inst.PhiBlock(arg_index);
-					if (def_parent != predecessor &&
-					    !dominates_idx(parent_idx_of(def_parent),
-					                   *block_indices.Find(predecessor))) {
-						return Fail("value IR Phi incoming definition does not dominate its edge");
-					}
-				} else if (def_parent == block) {
-					if (instruction_map.Find(definition)->position >= inst_pos) {
-						return Fail("value IR instruction uses a same-block definition before it");
-					}
-				} else if (!dominates_idx(parent_idx_of(def_parent), use_idx)) {
+	for (const auto& check: dom_checks) {
+		switch (check.kind) {
+			case 0u:
+				return Fail("value IR instruction uses a same-block definition before it");
+			case 1u:
+				if (!dominates_idx(parent_idx_of(check.def_parent), check.target_idx)) {
 					return Fail("value IR instruction definition does not dominate its use");
 				}
+				break;
+			case 2u:
+				if (!dominates_idx(parent_idx_of(check.def_parent), check.target_idx)) {
+					return Fail("value IR Phi incoming definition does not dominate its edge");
+				}
+				break;
+			case 3u: {
+				const auto* def_idx = block_indices.Find(check.def_parent);
+				if (def_idx == nullptr || !dominates_idx(*def_idx, check.target_idx)) {
+					return Fail("value IR branch condition definition does not dominate its use");
+				}
+				break;
 			}
-			++inst_pos;
-		}
-		const auto& info = *block;
-		if (!info.condition.IsEmpty() && !control_dominates(info.condition, block, use_idx)) {
-			return Fail("value IR branch condition definition does not dominate its use");
-		}
-		if (!info.indirect_target.IsEmpty() && !control_dominates(info.indirect_target, block, use_idx)) {
-			return Fail("value IR indirect selector definition does not dominate its use");
+			case 4u: {
+				const auto* def_idx = block_indices.Find(check.def_parent);
+				if (def_idx == nullptr || !dominates_idx(*def_idx, check.target_idx)) {
+					return Fail("value IR indirect selector definition does not dominate its use");
+				}
+				break;
+			}
+			default: break;
 		}
 	}
 }
