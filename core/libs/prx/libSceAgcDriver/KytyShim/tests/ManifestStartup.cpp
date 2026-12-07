@@ -974,6 +974,31 @@ void GuestTraversalWarmup() {
 
 }
 
+void BlockedJobsSkipTheLoneWait() {
+	constexpr size_t Words = 75'000;
+	const auto start  = ManifestAdmission::Clock::time_point {};
+	const auto caller = std::this_thread::get_id();
+	ManifestAdmission admission(2, nullptr);
+	ManifestAdmissionSample sample {.total = 16 * ManifestAdmission::GiB, .process = ManifestAdmission::GiB, .cpus = 8};
+	sample.available = 512 * ManifestAdmission::MiB;
+	admission.Sample(start, sample);
+	admission.SetPlaying(true);
+	Check(!admission.AdmitAwaitedForeground(start, Words, caller, start), "short memory keeps a fresh awaited draw waiting");
+	const auto blocked = start + ManifestAdmission::BlockedLoneWait;
+	admission.Sample(blocked, sample);
+	Check(!admission.AdmitForeground(blocked, Words, true, caller, start), "speculative title work keeps the long lone wait");
+	Check(!admission.Admit(blocked, Words, true, caller, start), "background work keeps the long lone wait");
+	const auto awaited = admission.AdmitAwaitedForeground(blocked, Words, caller, start);
+	Check(awaited.has_value(), "a lone awaited draw compiles once the short wait has passed");
+	admission.Finish(*awaited);
+	const auto promoted = admission.AdmitPromoted(blocked, Words, true, caller, start);
+	Check(promoted.has_value(), "a lone promoted job compiles once the short wait has passed");
+	admission.Finish(*promoted);
+	const auto lone = start + ManifestAdmission::LoneWait;
+	admission.Sample(lone, sample);
+	Check(admission.AdmitForeground(lone, Words, true, caller, start).has_value(), "other title work still runs after the long lone wait");
+}
+
 int main() {
 	ManifestDiscovery();
 	GuestTraversalWarmup();
@@ -982,6 +1007,7 @@ int main() {
 	AdmissionSettings();
 	MemoryAdmission();
 	AwaitedDriverAdmission();
+	BlockedJobsSkipTheLoneWait();
 	TitleJobsDoNotWaitForStartupJobs();
 	DriverCompilationsCappedWhileTitleRuns();
 	PromotedJobsKeepTheCap();
