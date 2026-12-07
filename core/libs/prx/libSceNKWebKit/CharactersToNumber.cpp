@@ -88,22 +88,23 @@ bool IsSpace(TCharacter character) {
 }
 
 template<typename TFloat>
-TFloat Convert(std::string digits, std::int64_t exponent) {
-    while (!digits.empty() && digits.back() == '0') {
-        digits.pop_back();
+TFloat Convert(char* digits, std::size_t digitCount, std::int64_t exponent) {
+    while (digitCount > 0 && digits[digitCount - 1] == '0') {
+        --digitCount;
         exponent = CheckedExponent(exponent + 1);
     }
-    if (digits.empty()) return 0;
-    const auto count = static_cast<std::int64_t>(digits.size());
+    if (digitCount == 0) return 0;
+    const auto count = static_cast<std::int64_t>(digitCount);
     CheckedExponent(exponent + count);
     if (exponent + count - 1 >= MaxDecimalPower) return std::numeric_limits<TFloat>::infinity();
     if (exponent + count <= MinDecimalPower) return 0;
-    digits += 'e';
-    digits += std::to_string(exponent);
+    digits[digitCount++] = 'e';
+    const auto exponentResult = std::to_chars(digits + digitCount, digits + MaxSignificantDigits + 32, exponent);
+    if (exponentResult.ec != std::errc()) throw std::logic_error("WTF::parseDouble: exponent formatting overflowed");
     TFloat value = 0;
-    const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    const auto result = std::from_chars(digits, exponentResult.ptr, value);
     if (result.ec == std::errc::result_out_of_range) return exponent + count > 0 ? std::numeric_limits<TFloat>::infinity() : 0;
-    if (result.ec != std::errc() || result.ptr != digits.data() + digits.size()) throw std::logic_error("WTF::parseDouble: decimal conversion rejected its digits");
+    if (result.ec != std::errc() || result.ptr != exponentResult.ptr) throw std::logic_error("WTF::parseDouble: decimal conversion rejected its digits");
     return value;
 }
 
@@ -126,7 +127,7 @@ public:
             }
         }
         while (IsDigit(*current)) {
-            if (digits.size() < MaxSignificantDigits) digits.push_back(static_cast<char>(*current));
+            if (digitCount < MaxSignificantDigits) digits[digitCount++] = static_cast<char>(*current);
             else {
                 insignificantDigits = CheckedExponent(insignificantDigits + 1);
                 nonzeroDigitDropped = nonzeroDigitDropped || *current != '0';
@@ -135,24 +136,24 @@ public:
         }
         if (*current == '.') {
             if (++current == end) {
-                if (digits.empty() && !leadingZero) return {0, 0};
+                if (digitCount == 0 && !leadingZero) return {0, 0};
                 return finish();
             }
-            if (digits.empty()) {
+            if (digitCount == 0) {
                 while (*current == '0') {
                     if (++current == end) return signedZero();
                     exponent = CheckedExponent(exponent - 1);
                 }
             }
             while (IsDigit(*current)) {
-                if (digits.size() < MaxSignificantDigits) {
-                    digits.push_back(static_cast<char>(*current));
+                if (digitCount < MaxSignificantDigits) {
+                    digits[digitCount++] = static_cast<char>(*current);
                     exponent = CheckedExponent(exponent - 1);
                 } else nonzeroDigitDropped = nonzeroDigitDropped || *current != '0';
                 if (++current == end) return finish();
             }
         }
-        if (!leadingZero && exponent == 0 && digits.empty()) return {0, 0};
+        if (!leadingZero && exponent == 0 && digitCount == 0) return {0, 0};
         if (*current == 'e' || *current == 'E') {
             const auto* marker = current;
             if (++current == end) return finishAt(marker);
@@ -187,17 +188,18 @@ private:
     ParsedNumber<TFloat> finish() {
         exponent = CheckedExponent(exponent + insignificantDigits);
         if (nonzeroDigitDropped) {
-            digits.push_back('1');
+            digits[digitCount++] = '1';
             exponent = CheckedExponent(exponent - 1);
         }
-        const TFloat converted = Convert<TFloat>(digits, exponent);
+        const TFloat converted = Convert<TFloat>(digits, digitCount, exponent);
         return {negative ? -converted : converted, static_cast<std::size_t>(current - input)};
     }
 
     const TCharacter* input;
     const TCharacter* current;
     const TCharacter* end;
-    std::string digits;
+    char digits[MaxSignificantDigits + 32];
+    std::size_t digitCount = 0;
     std::int64_t exponent = 0;
     std::int64_t insignificantDigits = 0;
     bool nonzeroDigitDropped = false;
@@ -219,15 +221,8 @@ double ParseDouble(const unsigned char* data, std::size_t length, std::size_t* p
 }
 
 double ParseDouble(const char16_t* data, std::size_t length, std::size_t* parsedLength) {
-    if (length <= ConversionBufferSize) {
-        std::array<unsigned char, ConversionBufferSize> buffer{};
-        for (std::size_t index = 0; index < length; ++index) buffer[index] = data[index] < 0x80 ? static_cast<unsigned char>(data[index]) : 0;
-        return ParseDouble(buffer.data(), length, parsedLength);
-    }
     if (length > std::numeric_limits<std::uint32_t>::max()) throw std::length_error("WTF::Vector: conversion buffer capacity above UINT_MAX");
-    std::vector<unsigned char> buffer(length);
-    for (std::size_t index = 0; index < length; ++index) buffer[index] = data[index] < 0x80 ? static_cast<unsigned char>(data[index]) : 0;
-    return ParseDouble(buffer.data(), length, parsedLength);
+    return StringToIeee<double>(data, length, parsedLength);
 }
 
 template<typename TCharacter>
