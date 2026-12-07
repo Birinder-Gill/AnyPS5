@@ -196,7 +196,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
 		    &native_buffer, &m_allocation, &allocation_result));
 	}
-	if (result == vk::Result::eSuccess && !spill_attempted && non_device_local_types != 0 &&
+	if (result == vk::Result::eSuccess && non_device_local_types != 0 &&
 	    graphics.memory_budget_ext_enabled) {
 		const auto& memory = graphics.physical_device_memory_properties;
 		const auto  heap   = memory.memoryTypes[allocation_result.memoryType].heapIndex;
