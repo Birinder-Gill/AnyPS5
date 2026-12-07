@@ -1176,6 +1176,8 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 				                                                            settle_label + sizeof(Value32)),
 				        "SettleInFlightReadbacks dropped a copy-queue readback that was not copied yet");
 			}
+			publication->gpu_copied.store(true, std::memory_order_release);
+			publication->gpu_copied.notify_all();
 			publication->copied.store(true, std::memory_order_release);
 			publication->copied.notify_all();
 			Require(buffers.WriteGpuLabel(settle_label, &Value32, sizeof(Value32)),
