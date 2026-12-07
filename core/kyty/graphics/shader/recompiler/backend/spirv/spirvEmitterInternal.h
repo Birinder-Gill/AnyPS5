@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
@@ -32,6 +33,85 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
 struct InputBinding : IR::StageInput {
 	uint32_t variable_id = 0;
+};
+
+template <typename K>
+struct FlatPtrSet {
+	std::vector<const K*> keys;
+
+	static size_t HashPtr(const K* ptr) noexcept {
+		uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+		v ^= v >> 17;
+		v *= 0xed5ad4bbu;
+		v ^= v >> 11;
+		return static_cast<size_t>(v);
+	}
+
+	void Clear() { keys.clear(); }
+
+	void Reserve(size_t expected) {
+		size_t cap = std::bit_ceil(std::max<size_t>(32u, expected * 2u));
+		keys.assign(cap, nullptr);
+	}
+
+	void Insert(const K* key) {
+		if (keys.empty()) Reserve(16u);
+		const size_t mask = keys.size() - 1u;
+		size_t       idx  = HashPtr(key) & mask;
+		while (keys[idx] != nullptr && keys[idx] != key) {
+			idx = (idx + 1u) & mask;
+		}
+		keys[idx] = key;
+	}
+
+	bool contains(const K* key) const noexcept { return Contains(key); }
+
+	bool Contains(const K* key) const noexcept {
+		if (keys.empty() || key == nullptr) return false;
+		const size_t mask = keys.size() - 1u;
+		size_t       idx  = HashPtr(key) & mask;
+		for (;;) {
+			const auto* k = keys[idx];
+			if (k == key) return true;
+			if (k == nullptr) return false;
+			idx = (idx + 1u) & mask;
+		}
+	}
+};
+
+template <typename K, typename V>
+struct FlatPtrMap {
+	struct Slot {
+		const K* key = nullptr;
+		V        val {};
+	};
+	std::vector<Slot> slots;
+
+	void Reset(size_t expected) {
+		const size_t cap = std::bit_ceil(std::max<size_t>(32u, expected * 2u));
+		slots.assign(cap, Slot {});
+	}
+
+	void Insert(const K* key, const V& val) {
+		const size_t mask = slots.size() - 1u;
+		size_t       idx  = FlatPtrSet<K>::HashPtr(key) & mask;
+		while (slots[idx].key != nullptr && slots[idx].key != key) {
+			idx = (idx + 1u) & mask;
+		}
+		slots[idx] = {key, val};
+	}
+
+	uint32_t FindOrMax(const K* key) const noexcept {
+		if (slots.empty() || key == nullptr) return UINT32_MAX;
+		const size_t mask = slots.size() - 1u;
+		size_t       idx  = FlatPtrSet<K>::HashPtr(key) & mask;
+		for (;;) {
+			const auto& s = slots[idx];
+			if (s.key == key) return s.val;
+			if (s.key == nullptr) return UINT32_MAX;
+			idx = (idx + 1u) & mask;
+		}
+	}
 };
 
 struct OutputBinding : IR::StageOutput {
@@ -237,7 +317,7 @@ struct EmitterState {
 	uint32_t                                         deferred_loop_guards   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
 	bool                                             converged_calls         = false;
-	std::unordered_set<const IR::Inst*>             pair_shared;
+	FlatPtrSet<IR::Inst>                             pair_shared;
 	uint32_t                                         bda_masked_function     = 0;
 	uint32_t                                         bda_dword_function      = 0;
 	uint32_t                                         bda_dword_masked_function = 0;

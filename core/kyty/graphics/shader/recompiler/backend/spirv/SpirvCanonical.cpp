@@ -3,12 +3,14 @@
 #include "common/logging/log.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
 #include <span>
 #include <string>
+#include <vector>
 #include <spirv-tools/libspirv.hpp>
 #include <spirv/unified1/spirv.hpp>
 
@@ -28,30 +30,154 @@ struct Instruction {
 	Section section;
 };
 
-struct Module {
-	const std::vector<uint32_t>& words;
+struct SortEntry {
+	uint32_t w0;
+	uint32_t w1;
+	uint32_t begin;
+	uint32_t size;
+};
+
+struct CanonicalScratch {
 	std::vector<Instruction> instructions;
 	std::vector<uint16_t> id_offsets;
 	std::vector<uint32_t> definitions;
 	std::vector<uint32_t> function_ends;
+	std::vector<uint8_t> id_int_words;
+	std::vector<uint32_t> header_and_entry_indices;
+	std::vector<uint32_t> entry_indices;
+	std::vector<uint32_t> name_indices;
+	std::vector<uint32_t> annotation_indices;
+	std::vector<uint8_t> live_functions;
+	std::vector<uint32_t> pending;
+	std::vector<uint8_t> used;
+	std::vector<uint32_t> declarations;
+	std::vector<uint32_t> ids;
+	std::vector<uint32_t> sort_scratch;
+	std::vector<SortEntry> sort_entries;
+};
+
+struct CanonicalScratchPool {
+	static constexpr size_t NumSlots = 64u;
+
+	struct alignas(64) Slot {
+		std::atomic<CanonicalScratch*> ptr {nullptr};
+	};
+
+	std::array<Slot, NumSlots> slots {};
+	std::atomic<uint32_t> next_slot {0u};
+
+	~CanonicalScratchPool() {
+		for (auto& slot: slots) {
+			delete slot.ptr.exchange(nullptr, std::memory_order_acq_rel);
+		}
+	}
+
+	CanonicalScratch* Acquire(uint32_t& slot_hint) {
+		if (slot_hint == 0u) {
+			slot_hint = (next_slot.fetch_add(1u, std::memory_order_relaxed) & (NumSlots - 1u)) + 1u;
+		}
+		const size_t primary = static_cast<size_t>(slot_hint - 1u);
+		if (auto* scratch = slots[primary].ptr.exchange(nullptr, std::memory_order_acquire)) {
+			return scratch;
+		}
+		for (size_t offset = 1u; offset < NumSlots; ++offset) {
+			if (auto* scratch = slots[(primary + offset) & (NumSlots - 1u)].ptr.exchange(
+			        nullptr, std::memory_order_acquire)) {
+				return scratch;
+			}
+		}
+		return new CanonicalScratch();
+	}
+
+	void Release(CanonicalScratch* scratch, uint32_t slot_hint) noexcept {
+		if (scratch == nullptr) return;
+		const size_t primary = slot_hint == 0u ? 0u : static_cast<size_t>(slot_hint - 1u);
+		CanonicalScratch* expected = nullptr;
+		if (slots[primary].ptr.compare_exchange_strong(expected, scratch, std::memory_order_release,
+		                                               std::memory_order_relaxed)) {
+			return;
+		}
+		for (size_t offset = 1u; offset < NumSlots; ++offset) {
+			expected = nullptr;
+			if (slots[(primary + offset) & (NumSlots - 1u)].ptr.compare_exchange_strong(
+			        expected, scratch, std::memory_order_release, std::memory_order_relaxed)) {
+				return;
+			}
+		}
+		delete scratch;
+	}
+};
+
+struct Module {
+	const std::vector<uint32_t>& words;
+	std::vector<Instruction>& instructions;
+	std::vector<uint16_t>& id_offsets;
+	std::vector<uint32_t>& definitions;
+	std::vector<uint32_t>& function_ends;
+	std::vector<uint8_t>& id_int_words;
+	std::vector<uint32_t>& header_and_entry_indices;
+	std::vector<uint32_t>& entry_indices;
+	std::vector<uint32_t>& name_indices;
+	std::vector<uint32_t>& annotation_indices;
 	uint32_t offset = 5;
 	uint32_t function = 0;
+	uint32_t first_function_inst = UINT32_MAX;
 	std::string failure;
 
-	explicit Module(const std::vector<uint32_t>& source)
-	    : words(source), definitions(source[3]), function_ends(source[3]) {
-		instructions.reserve(source.size() / 4u);
-		id_offsets.reserve(source.size() * 3u / 4u);
+	Module(const std::vector<uint32_t>& source, CanonicalScratch& scratch)
+	    : words(source),
+	      instructions(scratch.instructions),
+	      id_offsets(scratch.id_offsets),
+	      definitions(scratch.definitions),
+	      function_ends(scratch.function_ends),
+	      id_int_words(scratch.id_int_words),
+	      header_and_entry_indices(scratch.header_and_entry_indices),
+	      entry_indices(scratch.entry_indices),
+	      name_indices(scratch.name_indices),
+	      annotation_indices(scratch.annotation_indices) {
+		instructions.clear();
+		id_offsets.clear();
+		header_and_entry_indices.clear();
+		entry_indices.clear();
+		name_indices.clear();
+		annotation_indices.clear();
+		const size_t min_insts = source.size() / 4u;
+		if (instructions.capacity() < min_insts) instructions.reserve(min_insts);
+		const size_t min_offsets = source.size() * 3u / 4u;
+		if (id_offsets.capacity() < min_offsets) id_offsets.reserve(min_offsets);
+		definitions.assign(source[3], 0u);
+		function_ends.assign(source[3], 0u);
 	}
 
 	void Reset() {
 		instructions.clear();
 		id_offsets.clear();
+		header_and_entry_indices.clear();
+		entry_indices.clear();
+		name_indices.clear();
+		annotation_indices.clear();
 		std::fill(definitions.begin(), definitions.end(), 0u);
 		std::fill(function_ends.begin(), function_ends.end(), 0u);
 		offset = 5;
 		function = 0;
+		first_function_inst = UINT32_MAX;
 		failure.clear();
+	}
+
+	void RecordSection(uint32_t index, Section section) {
+		switch (section) {
+			case Section::Header: header_and_entry_indices.push_back(index); break;
+			case Section::Entry:
+				header_and_entry_indices.push_back(index);
+				entry_indices.push_back(index);
+				break;
+			case Section::Name: name_indices.push_back(index); break;
+			case Section::Annotation: annotation_indices.push_back(index); break;
+			case Section::Function:
+				if (first_function_inst == UINT32_MAX) first_function_inst = index;
+				break;
+			case Section::Declaration: break;
+		}
 	}
 
 	std::span<const uint16_t> IdOffsets(const Instruction& inst) const {
@@ -99,6 +225,7 @@ struct Module {
 		}
 		module.instructions.push_back({module.offset, ids, result, module.function, parsed->num_words,
 		                               static_cast<uint16_t>(module.id_offsets.size() - ids), opcode, section});
+		module.RecordSection(index, section);
 		module.offset += parsed->num_words;
 		if (result != 0) module.definitions[result] = index + 1;
 		if (opcode == spv::OpFunctionEnd) {
@@ -123,7 +250,8 @@ bool TryFastParse(Module& module) {
 		return false;
 	}
 	const uint32_t bound = words[3];
-	std::vector<uint8_t> id_int_words(bound, 0);
+	auto& id_int_words = module.id_int_words;
+	id_int_words.assign(bound, 0u);
 	uint32_t glsl_import = 0;
 	for (uint32_t offset = 5u; offset < words.size();) {
 		const uint32_t head = words[offset];
@@ -692,6 +820,7 @@ bool TryFastParse(Module& module) {
 		module.instructions.push_back({offset, ids_start, result, module.function, wc,
 		                               static_cast<uint16_t>(module.id_offsets.size() - ids_start), opcode,
 		                               section});
+		module.RecordSection(index, section);
 		offset += wc;
 		module.offset = offset;
 		if (result != 0) module.definitions[result] = index + 1;
@@ -708,7 +837,24 @@ bool TryFastParse(Module& module) {
 
 bool Canonicalize(std::vector<uint32_t>& words) {
 	if (words.size() < 5) return false;
-	Module module(words);
+	static CanonicalScratchPool scratch_pool;
+	thread_local uint32_t slot_hint = 0u;
+	CanonicalScratch* scratch_ptr = scratch_pool.Acquire(slot_hint);
+	struct ScratchGuard {
+		CanonicalScratchPool& pool;
+		CanonicalScratch* ptr;
+		uint32_t slot;
+		bool trim;
+		~ScratchGuard() {
+			if (trim) {
+				delete ptr;
+			} else {
+				pool.Release(ptr, slot);
+			}
+		}
+	} scratch_guard {scratch_pool, scratch_ptr, slot_hint, words.size() > 131072u || words[3] > 65536u};
+	auto& scratch_buf = *scratch_ptr;
+	Module module(words, scratch_buf);
 	if (!TryFastParse(module)) {
 		module.Reset();
 		thread_local const spvtools::Context context(SPV_ENV_UNIVERSAL_1_6);
@@ -730,16 +876,18 @@ bool Canonicalize(std::vector<uint32_t>& words) {
 		spvDiagnosticDestroy(diagnostic);
 	}
 
-	std::vector<uint8_t> live_functions(module.definitions.size(), 0);
-	std::vector<uint32_t> pending;
+	auto& live_functions = scratch_buf.live_functions;
+	live_functions.assign(module.definitions.size(), 0u);
+	auto& pending = scratch_buf.pending;
+	pending.clear();
 	const auto use_function = [&](uint32_t id) {
 		if (!live_functions[id]) {
 			live_functions[id] = 1;
 			pending.push_back(id);
 		}
 	};
-	for (const auto& inst: module.instructions) {
-		if (inst.section == Section::Entry) use_function(module.Word(inst, 2));
+	for (const auto index: module.entry_indices) {
+		use_function(module.Word(module.instructions[index], 2));
 	}
 	while (!pending.empty()) {
 		const auto id = pending.back();
@@ -751,8 +899,10 @@ bool Canonicalize(std::vector<uint32_t>& words) {
 		}
 	}
 
-	std::vector<uint8_t> used(module.definitions.size(), 0);
-	std::vector<uint32_t> declarations;
+	auto& used = scratch_buf.used;
+	used.assign(module.definitions.size(), 0u);
+	auto& declarations = scratch_buf.declarations;
+	declarations.clear();
 	const auto use = [&](auto&& self, uint32_t id) -> void {
 		if (used[id] || module.definitions[id] == 0) return;
 		used[id] = 1;
@@ -765,7 +915,8 @@ bool Canonicalize(std::vector<uint32_t>& words) {
 		}
 		declarations.push_back(index);
 	};
-	for (const auto& inst: module.instructions) {
+	for (const auto index: module.header_and_entry_indices) {
+		const auto& inst = module.instructions[index];
 		if (inst.section == Section::Entry) {
 			for (auto operand: module.IdOffsets(inst).subspan(1)) {
 				const auto id = module.Word(inst, operand);
@@ -775,89 +926,107 @@ bool Canonicalize(std::vector<uint32_t>& words) {
 				const auto storage_class = module.Word(def, 3);
 				if (storage_class == spv::StorageClassInput || storage_class == spv::StorageClassOutput) use(use, id);
 			}
-		} else if (inst.opcode == spv::OpDecorate && inst.words >= 4 &&
-		           module.Word(inst, 2) == spv::DecorationBuiltIn &&
-		           module.Word(inst, 3) == spv::BuiltInWorkgroupSize) {
+		} else if (inst.result == 0) {
+			for (auto operand: module.IdOffsets(inst)) use(use, module.Word(inst, operand));
+		}
+	}
+	for (const auto index: module.annotation_indices) {
+		const auto& inst = module.instructions[index];
+		if (inst.opcode == spv::OpDecorate && inst.words >= 4 &&
+		    module.Word(inst, 2) == spv::DecorationBuiltIn &&
+		    module.Word(inst, 3) == spv::BuiltInWorkgroupSize) {
 			use(use, module.Word(inst, 1));
-		} else if ((inst.section == Section::Function && live_functions[inst.function]) ||
-		           (inst.section == Section::Header && inst.result == 0)) {
+		}
+	}
+	const size_t total_insts = module.instructions.size();
+	for (size_t i = module.first_function_inst; i < total_insts; ++i) {
+		const auto& inst = module.instructions[i];
+		if (inst.section == Section::Function && live_functions[inst.function]) {
 			for (auto operand: module.IdOffsets(inst)) use(use, module.Word(inst, operand));
 		}
 	}
 
-	std::vector<uint32_t> ids(module.definitions.size());
+	auto& ids = scratch_buf.ids;
+	ids.assign(module.definitions.size(), 0u);
 	uint32_t next_id = 1;
-	for (const auto& inst: module.instructions) {
+	for (const auto index: module.header_and_entry_indices) {
+		const auto& inst = module.instructions[index];
 		if (inst.section == Section::Header && inst.result != 0 && used[inst.result]) ids[inst.result] = next_id++;
 	}
 	for (auto index: declarations) ids[module.instructions[index].result] = next_id++;
-	for (const auto& inst: module.instructions) {
+	for (size_t i = module.first_function_inst; i < total_insts; ++i) {
+		const auto& inst = module.instructions[i];
 		if (inst.section == Section::Function && inst.result != 0 && live_functions[inst.function]) ids[inst.result] = next_id++;
 	}
 
-	std::vector<uint32_t> canonical(words.begin(), words.begin() + 5);
-	canonical.reserve(words.size());
+	std::vector<uint32_t> canonical(words.size());
+	std::memcpy(canonical.data(), words.data(), 5u * sizeof(uint32_t));
 	canonical[3] = next_id;
-	const auto append = [&](std::vector<uint32_t>& output, const Instruction& inst) {
-		const auto begin = output.size();
-		output.resize(begin + inst.words);
-		std::memcpy(output.data() + begin, words.data() + inst.offset, inst.words * sizeof(uint32_t));
-		for (auto operand: module.IdOffsets(inst)) output[begin + operand] = ids[module.Word(inst, operand)];
+	uint32_t* dst = canonical.data() + 5u;
+	const auto append_ptr = [&](uint32_t* output, const Instruction& inst) {
+		std::memcpy(output, words.data() + inst.offset, inst.words * sizeof(uint32_t));
+		for (auto operand: module.IdOffsets(inst)) output[operand] = ids[module.Word(inst, operand)];
+		return inst.words;
 	};
-	const auto append_sorted = [&](Section section) {
-		struct Entry {
-			uint32_t w0;
-			uint32_t w1;
-			uint32_t begin;
-			uint32_t size;
-		};
-		std::vector<uint32_t> scratch;
-		std::vector<Entry> entries;
+	const auto append_sorted = [&](Section section, const std::vector<uint32_t>& indices) {
+		auto& scratch = scratch_buf.sort_scratch;
+		auto& entries = scratch_buf.sort_entries;
+		scratch.clear();
+		entries.clear();
 		if (section == Section::Annotation) {
-			scratch.reserve(module.instructions.size() / 2u);
-			entries.reserve(module.instructions.size() / 8u);
+			const size_t est_words = indices.size() * 4u;
+			if (scratch.capacity() < est_words) scratch.reserve(est_words);
+			if (entries.capacity() < indices.size()) entries.reserve(indices.size());
 		}
-		for (const auto& inst: module.instructions) {
-			if (inst.section != section || ids[module.Word(inst, 1)] == 0) continue;
+		for (const auto index: indices) {
+			const auto& inst = module.instructions[index];
+			if (ids[module.Word(inst, 1)] == 0) continue;
 			const auto begin = static_cast<uint32_t>(scratch.size());
-			append(scratch, inst);
-			const auto size = static_cast<uint32_t>(scratch.size()) - begin;
-			entries.push_back({scratch[begin], scratch[begin + 1], begin, size});
+			scratch.resize(begin + inst.words);
+			append_ptr(scratch.data() + begin, inst);
+			entries.push_back({scratch[begin], scratch[begin + 1], begin, inst.words});
 		}
-		std::ranges::sort(entries, [&](const Entry& a, const Entry& b) {
-			if (a.w0 != b.w0) return a.w0 < b.w0;
-			if (a.w1 != b.w1) return a.w1 < b.w1;
-			return std::lexicographical_compare(scratch.data() + a.begin + 2, scratch.data() + a.begin + a.size,
-			                                    scratch.data() + b.begin + 2, scratch.data() + b.begin + b.size);
-		});
+		if (entries.empty()) return;
+		if (entries.size() > 1u) {
+			std::ranges::sort(entries, [&](const SortEntry& a, const SortEntry& b) {
+				if (a.w0 != b.w0) return a.w0 < b.w0;
+				if (a.w1 != b.w1) return a.w1 < b.w1;
+				return std::lexicographical_compare(scratch.data() + a.begin + 2, scratch.data() + a.begin + a.size,
+				                                    scratch.data() + b.begin + 2, scratch.data() + b.begin + b.size);
+			});
+		}
 		for (const auto& entry: entries) {
-			const auto dst = canonical.size();
-			canonical.resize(dst + entry.size);
-			std::memcpy(canonical.data() + dst, scratch.data() + entry.begin, entry.size * sizeof(uint32_t));
+			std::memcpy(dst, scratch.data() + entry.begin, entry.size * sizeof(uint32_t));
+			dst += entry.size;
 		}
 	};
-	for (const auto& inst: module.instructions) {
+	for (const auto index: module.header_and_entry_indices) {
+		const auto& inst = module.instructions[index];
 		if (inst.section == Section::Header && (inst.result == 0 || ids[inst.result] != 0)) {
-			append(canonical, inst);
+			dst += append_ptr(dst, inst);
 		} else if (inst.section == Section::Entry) {
-			const auto begin = canonical.size();
 			const auto interfaces = module.IdOffsets(inst).subspan(1);
 			const auto end = interfaces.empty() ? inst.words : interfaces.front();
-			canonical.insert(canonical.end(), words.begin() + inst.offset, words.begin() + inst.offset + end);
-			canonical[begin + 2] = ids[module.Word(inst, 2)];
+			std::memcpy(dst, words.data() + inst.offset, end * sizeof(uint32_t));
+			dst[2] = ids[module.Word(inst, 2)];
+			uint32_t* if_dst = dst + end;
 			for (auto operand: interfaces) {
-				if (auto id = ids[module.Word(inst, operand)]; id != 0) canonical.push_back(id);
+				if (auto id = ids[module.Word(inst, operand)]; id != 0) *if_dst++ = id;
 			}
-			std::ranges::sort(std::span(canonical).subspan(begin + end));
-			canonical[begin] = ((canonical.size() - begin) << spv::WordCountShift) | spv::OpEntryPoint;
+			std::ranges::sort(std::span(dst + end, if_dst));
+			const auto wc = static_cast<uint32_t>(if_dst - dst);
+			dst[0] = (wc << spv::WordCountShift) | spv::OpEntryPoint;
+			dst = if_dst;
 		}
 	}
-	append_sorted(Section::Name);
-	append_sorted(Section::Annotation);
-	for (auto index: declarations) append(canonical, module.instructions[index]);
-	for (const auto& inst: module.instructions) {
-		if (inst.section == Section::Function && live_functions[inst.function]) append(canonical, inst);
+	if (!module.name_indices.empty()) append_sorted(Section::Name, module.name_indices);
+	if (!module.annotation_indices.empty()) append_sorted(Section::Annotation, module.annotation_indices);
+	for (auto index: declarations) dst += append_ptr(dst, module.instructions[index]);
+	for (size_t i = module.first_function_inst; i < total_insts; ++i) {
+		const auto& inst = module.instructions[i];
+		if (inst.section == Section::Function && live_functions[inst.function]) dst += append_ptr(dst, inst);
 	}
+	canonical.resize(static_cast<size_t>(dst - canonical.data()));
 	words = std::move(canonical);
 	return true;
 }
