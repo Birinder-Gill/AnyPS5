@@ -1000,6 +1000,162 @@ void CheckBranchlessRobustRawLoad() {
 	            robust_branches, fallback_selects, robust_selects);
 }
 
+void CheckLiveFormattedOutlining() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0x34020082u,
+	    0xe00c1000u, 0x80000201u,
+	    0xe00c1010u, 0x80000601u,
+	    0xe00c1020u, 0x80000a01u,
+	    0xe00c1030u, 0x80000e01u,
+	    0xbf8c0000u,
+	    0xe01c1000u, 0x80010201u,
+	    0xe01c1010u, 0x80010601u,
+	    0xe01c1020u, 0x80010a01u,
+	    0xe01c1030u, 0x80010e01u,
+	    0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x51a2u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "live formatted outlining: runtime compute buffer materializes");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "live formatted outlining: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "live formatted outlining: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   load_helper  = 0;
+	uint32_t   store_helper = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpName || inst.words.size() < 3u) continue;
+		const auto name = ReadSpirvString(inst.words.subspan(2u));
+		if (name.starts_with("load_live_formatted_")) load_helper = inst.words[1];
+		if (name.starts_with("store_live_formatted_")) store_helper = inst.words[1];
+	}
+	Check(load_helper != 0u, "live formatted outlining: emits shared load_live_formatted helper");
+	Check(store_helper != 0u, "live formatted outlining: emits shared store_live_formatted helper");
+	size_t load_calls  = 0;
+	size_t store_calls = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpFunctionCall || inst.words.size() < 4u) continue;
+		if (inst.words[3] == load_helper) ++load_calls;
+		if (inst.words[3] == store_helper) ++store_calls;
+	}
+	Check(load_calls == 4u, "live formatted outlining: calls load helper 4 times");
+	Check(store_calls == 4u, "live formatted outlining: calls store helper 4 times");
+	std::printf("%s: live formatted outlining: load_calls=%zu store_calls=%zu words=%zu\n",
+	            g_name, load_calls, store_calls, compiled.spirv.size());
+}
+
+void CheckImageHeapOutlining() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0xf4080600u, 0xfa000100u, 0x7e080d00u, 0x060808f0u, 0x100808ffu, 0x3c800000u, 0x7e0a02f0u, 0x340c0084u,
+	    0x7e100280u, 0x7e120280u, 0x7e140280u, 0x7e160280u, 0xbe830380u, 0xbf0a0203u, 0xbf840022u, 0x8f248503u,
+	    0xf40c0200u, 0x48000000u, 0xbf8cc07fu,
+	    0xf09c0f08u, 0x00c20004u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x00c20005u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x00c20006u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x00c20007u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0x80038103u, 0xbf82ffdcu, 0xe0781000u, 0x80010806u, 0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x4eb1u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	options.generic_graphics   = true;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "image heap outlining: fixture has one image read through a descriptor table");
+		return;
+	}
+	auto& indirect        = plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect->table_source = plan.info.buffers.front().source;
+	indirect->table_scalar = true;
+	indirect->table_array  = false;
+	indirect->table_maximum = 2u;
+	plan.info.images.front().dimension = Recompiler::Decoder::ImageDimension::Dim2DArray;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	IR::ResourceSpecialization shape;
+	plan.stage = ShaderType::Pixel;
+	const char* reason = nullptr;
+	const bool  accepted = IR::GenericGraphicsShape(plan, shape, &reason);
+	plan.stage = ShaderType::Compute;
+	Check(accepted, std::string("image heap outlining: generic form accepted: ") + (reason ? reason : ""));
+	if (!accepted) return;
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, shape, 0);
+	Check(!compiled.spirv.empty(), "image heap outlining: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "image heap outlining: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   heap_helper  = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpName && inst.words.size() >= 3u &&
+		    ReadSpirvString(inst.words.subspan(2u)) == "sample_image_heap") {
+			heap_helper = inst.words[1];
+		}
+	}
+	Check(heap_helper != 0u, "image heap outlining: emits sample_image_heap helper");
+	size_t heap_calls = 0;
+	size_t switches   = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunctionCall && inst.words.size() >= 4u && inst.words[3] == heap_helper) {
+			++heap_calls;
+		}
+		if (inst.op == spv::OpSwitch) ++switches;
+	}
+	Check(heap_calls == 4u, "image heap outlining: calls sample_image_heap 4 times");
+	Check(switches == 1u, "image heap outlining: emits only 1 OpSwitch");
+	std::printf("%s: image heap outlining: calls=%zu switches=%zu words=%zu\n",
+	            g_name, heap_calls, switches, compiled.spirv.size());
+}
+
 }
 
 int main() {
@@ -1018,6 +1174,8 @@ int main() {
 		CheckTablePlaceholder();
 		CheckLiveFormattedComputeDecoder();
 		CheckBranchlessRobustRawLoad();
+		CheckLiveFormattedOutlining();
+		CheckImageHeapOutlining();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

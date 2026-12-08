@@ -334,6 +334,32 @@ struct EmitterState {
 	uint32_t                                         live_buffer_component_function = 0;
 	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
 	uint32_t                                         formatted_store_fields = 0;
+	struct LiveFormatHelperKey {
+		uint32_t resource        = 0;
+		uint32_t components      = 0;
+		uint32_t data_bits       = 0;
+		uint32_t component_count = 0;
+		bool     coherent        = false;
+		bool     idxen           = false;
+		bool     offen           = false;
+		bool     is_store        = false;
+		auto operator<=>(const LiveFormatHelperKey&) const = default;
+	};
+	struct ImageHeapHelperKey {
+		uint32_t root_resource   = 0;
+		bool     is_sample       = false;
+		bool     marked          = true;
+		bool     sampler_dynamic = false;
+		uint32_t sampler_float   = 0;
+		uint32_t sampler_int     = 0;
+		uint32_t dmask           = 0xfu;
+		uint32_t data_bits       = 32u;
+		uint32_t component_count = 4u;
+		auto operator<=>(const ImageHeapHelperKey&) const = default;
+	};
+	bool                                             outline_live_format     = false;
+	std::map<LiveFormatHelperKey, uint32_t>          live_format_helpers;
+	std::map<ImageHeapHelperKey, uint32_t>           image_heap_helpers;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
 	uint32_t                                         bvh_intersect_function  = 0;
 	uint32_t                                         bvh_triangle_function   = 0;
@@ -478,8 +504,9 @@ inline void EmitLabel(EmitterState& state, uint32_t label) {
 uint32_t TypeId(EmitterState& state, IR::Type type);
 
 inline spv::FunctionControlMask SharedHelperControl(const EmitterState& state) {
-	return state.program.inlined_call_entries.empty() ? spv::FunctionControlMaskNone
-	                                                  : spv::FunctionControlDontInlineMask;
+	return (state.program.inlined_call_entries.empty() && !state.outline_live_format)
+	           ? spv::FunctionControlMaskNone
+	           : spv::FunctionControlDontInlineMask;
 }
 
 template <spv::Op opcode, IR::Type type, typename... Args>
@@ -849,6 +876,7 @@ uint32_t RayStatsEnabled(EmitterState& state);
 void EmitGuestRayCount(EmitterState& state, uint32_t count);
 void EmitRayMarkCount(EmitterState& state, uint32_t dword, uint32_t count);
 void DefineIndirectBufferLoads(ValueEmitContext& ctx);
+void DefineImageHeapFunctions(ValueEmitContext& ctx);
 void DefineBvhIntersect(EmitterState& state);
 void DefineTrinityBvhIntersect(EmitterState& state);
 uint32_t BvhNode(EmitterState& state, uint32_t address);
