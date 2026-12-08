@@ -449,6 +449,29 @@ DriverGate                       g_graphics_gate;
 DriverGate                       g_module_gate;
 PFN_vkCreateGraphicsPipelines    g_create_graphics_pipelines = nullptr;
 thread_local bool                t_module_pass = false;
+bool                             g_driver_misses_lookups = false;
+
+struct CachedPipeline {
+	VkPipelineCache               cache = VK_NULL_HANDLE;
+	std::array<VkShaderModule, 6> modules {};
+
+	bool operator==(const CachedPipeline&) const = default;
+};
+
+bool WholeGraphics(const VkGraphicsPipelineCreateInfo& info) {
+	if (info.stageCount == 0 || (info.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0) return false;
+	for (const auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next != nullptr; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) return false;
+	}
+	return true;
+}
+
+CachedPipeline CachedGraphics(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo& info) {
+	CachedPipeline pipeline {.cache = cache};
+	const auto     count = std::min<size_t>(info.stageCount, pipeline.modules.size());
+	for (size_t i = 0; i < count; ++i) pipeline.modules[i] = info.pStages[i].module;
+	return pipeline;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL GatedCreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                                                            const VkComputePipelineCreateInfo* infos,
@@ -485,10 +508,12 @@ struct StartupGate {
 	uint32_t                                             graphics_link_lookups = 0;
 	GraphicsProbe                                        graphics_probe = GraphicsProbe::Native;
 	VkPipelineCache                                      graphics_cache   = VK_NULL_HANDLE;
+	std::vector<CachedPipeline>                          stored;
 
 	void Reset() {
 		std::lock_guard lock(mutex);
 		created.clear();
+		stored.clear();
 		graphics_open    = true;
 		graphics_entered = 0;
 		graphics_created = 0;
@@ -568,7 +593,21 @@ VKAPI_ATTR VkResult VKAPI_CALL StartupGatedCreateGraphicsPipelines(VkDevice devi
 		info.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
 		return g_create_graphics_pipelines(device, cache, count, &info, allocator, pipelines);
 	}
-	return g_create_graphics_pipelines(device, cache, count, infos, allocator, pipelines);
+	const auto result = g_create_graphics_pipelines(device, cache, count, infos, allocator, pipelines);
+	if (!g_driver_misses_lookups || count != 1 || cache == VK_NULL_HANDLE || !WholeGraphics(infos[0])) return result;
+	const auto cached = CachedGraphics(cache, infos[0]);
+	{
+		std::lock_guard lock(g_startup_gate.mutex);
+		auto&           stored = g_startup_gate.stored;
+		if (!(infos[0].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) {
+			if (result == VK_SUCCESS) stored.push_back(cached);
+			return result;
+		}
+		if (result != VK_PIPELINE_COMPILE_REQUIRED || std::ranges::find(stored, cached) == stored.end()) return result;
+	}
+	auto info = infos[0];
+	info.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+	return g_create_graphics_pipelines(device, cache, count, &info, allocator, pipelines);
 }
 
 struct LoadGate {
@@ -579,6 +618,7 @@ struct LoadGate {
 	std::unordered_set<VkShaderModule> passed;
 	std::unordered_set<VkShaderModule> entered;
 	std::unordered_set<VkShaderModule> compiled;
+	std::vector<CachedPipeline>        stored;
 	bool                               open           = true;
 	uint32_t                           compiling      = 0;
 	uint32_t                           most_compiling = 0;
@@ -590,6 +630,7 @@ struct LoadGate {
 		passed.clear();
 		entered.clear();
 		compiled.clear();
+		stored.clear();
 		open           = false;
 		compiling      = 0;
 		most_compiling = 0;
@@ -615,6 +656,10 @@ struct LoadGate {
 	bool WaitCompiling(uint32_t count) {
 		std::unique_lock lock(mutex);
 		return changed.wait_for(lock, Woken, [&] { return compiling >= count; });
+	}
+	bool Stored(const CachedPipeline& pipeline) {
+		std::lock_guard lock(mutex);
+		return std::ranges::find(stored, pipeline) != stored.end();
 	}
 };
 
@@ -642,12 +687,21 @@ VKAPI_ATTR VkResult VKAPI_CALL LoadGatedCreateComputePipelines(VkDevice device, 
 			g_load_gate.changed.wait(lock, [&] { return g_load_gate.open || g_load_gate.passed.contains(module); });
 		}
 	}
-	const auto result = g_gate.real(device, cache, count, infos, allocator, pipelines);
+	auto                 result = g_gate.real(device, cache, count, infos, allocator, pipelines);
+	const CachedPipeline cached {.cache = cache, .modules = {module}};
+	if (lookup && result == VK_PIPELINE_COMPILE_REQUIRED && g_load_gate.Stored(cached)) {
+		auto info = infos[0];
+		info.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+		result = g_gate.real(device, cache, count, &info, allocator, pipelines);
+	}
 	{
 		std::lock_guard lock(g_load_gate.mutex);
 		if (compiling) {
 			--g_load_gate.compiling;
 			g_load_gate.compiled.insert(module);
+		}
+		if (g_driver_misses_lookups && !lookup && result == VK_SUCCESS && cache != VK_NULL_HANDLE) {
+			g_load_gate.stored.push_back(cached);
 		}
 	}
 	g_load_gate.changed.notify_all();
@@ -2423,10 +2477,52 @@ void GraphicsDeferredCpuFlatReadUnlocksProgramLock(GraphicContext& graphics) {
 }
 #endif
 
+bool DriverMissesEveryLookup(GraphicContext& graphics) {
+	if (!graphics.pipeline_cache_lookup_enabled) return false;
+	const auto                         code = SizedComputeShader(3);
+	const vk::ShaderModuleCreateInfo   module_info {.codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()};
+	const vk::PipelineLayoutCreateInfo layout_info {};
+	const vk::PipelineCacheCreateInfo  cache_info {};
+	vk::ShaderModule                   module;
+	vk::PipelineLayout                 layout;
+	vk::PipelineCache                  cache;
+	Require(graphics.device.createShaderModule(&module_info, nullptr, &module) == vk::Result::eSuccess &&
+	            graphics.device.createPipelineLayout(&layout_info, nullptr, &layout) == vk::Result::eSuccess &&
+	            graphics.device.createPipelineCache(&cache_info, nullptr, &cache) == vk::Result::eSuccess,
+	        "could not prepare the driver cache probe");
+	vk::ComputePipelineCreateInfo info {
+	    .stage  = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
+	    .layout = layout,
+	};
+	vk::Pipeline created;
+	vk::Pipeline found;
+	const auto   create = graphics.device.createComputePipelines(cache, 1, &info, nullptr, &created);
+	info.flags          = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	const auto   lookup = create == vk::Result::eSuccess
+	                          ? graphics.device.createComputePipelines(cache, 1, &info, nullptr, &found)
+	                          : create;
+	graphics.device.destroyPipeline(found, nullptr);
+	graphics.device.destroyPipeline(created, nullptr);
+	graphics.device.destroyPipelineCache(cache, nullptr);
+	graphics.device.destroyPipelineLayout(layout, nullptr);
+	graphics.device.destroyShaderModule(module, nullptr);
+	Require(create == vk::Result::eSuccess, "the driver cache probe could not create its pipeline");
+	Require(lookup == vk::Result::eSuccess || lookup == vk::Result::ePipelineCompileRequired,
+	        "the driver cache probe lookup failed: " + vk::to_string(lookup));
+	return lookup == vk::Result::ePipelineCompileRequired;
+}
+
 int Run(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
 	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
+	g_driver_misses_lookups = DriverMissesEveryLookup(graphics);
+	if (g_driver_misses_lookups) {
+		std::printf("%s: the driver answers VK_PIPELINE_COMPILE_REQUIRED to a lookup of a pipeline it has just created in "
+		            "the same pipeline cache; the test's gates answer the lookups of the pipelines created in a pipeline "
+		            "cache\n",
+		            Name);
+	}
 	g_create_shader_module = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = ObserveShaderModule;
 	g_gate.real = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
