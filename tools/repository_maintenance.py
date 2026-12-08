@@ -208,8 +208,24 @@ def ask_model_once(payload, key, timeout):
             "content-type": "application/json",
         },
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            detail = json.loads(error.read() or b"{}").get("error") or {}
+        except (ValueError, OSError):
+            detail = {}
+        error.api_detail = f"{detail.get('type', '')}: {detail.get('message', '')}"[:300]
+        raise
+
+
+def api_detail(error):
+    detail = getattr(error, "api_detail", "")
+    words = os.environ.get("PUBLIC_SCAN_WORDS", "")
+    if not detail or not words.strip() or not safe_for_publication(detail.encode(), words):
+        return ""
+    return f" ({detail})"
 
 
 def model_review(context, key, sources, deadline, anchors=None):
@@ -1228,7 +1244,7 @@ def run(mode):
                     break
         except (urllib.error.URLError, TimeoutError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError) as error:
             failures.append(number)
-            code = f" HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else ""
+            code = f" HTTP {error.code}{api_detail(error)}" if isinstance(error, urllib.error.HTTPError) else ""
             note(f"- #{number} failed: {type(error).__name__}{code}.")
     if failures:
         raise RuntimeError(f"Maintenance failed on {len(failures)} thread(s).")
@@ -1405,6 +1421,6 @@ if __name__ == "__main__":
     try:
         main()
     except urllib.error.HTTPError as error:
-        sys.exit(f"External API request failed (HTTP {error.code}).")
+        sys.exit(f"External API request failed (HTTP {error.code}){api_detail(error)}.")
     except (RuntimeError, subprocess.TimeoutExpired) as error:
         sys.exit(str(error))
