@@ -1207,6 +1207,7 @@ struct GraphicsModules {
 		key.rendering.depth_format           = vk::Format::eUndefined;
 		key.rendering.stencil_format         = vk::Format::eUndefined;
 		key.static_params.samples            = 1u;
+		key.static_params.topology           = vk::PrimitiveTopology::eTriangleList;
 		key.static_params.polygon_mode       = vk::PolygonMode::eFill;
 		key.static_params.depth_clip_enable  = true;
 		key.static_params.color_mask[0]      = 0x0fu;
@@ -1805,8 +1806,7 @@ void RebuildGraphicsApplicationCache(GraphicContext& graphics) {
 	if (!graphics.pipeline_cache_lookup_enabled) return;
 	const WholePipelines  whole(graphics);
 	const GraphicsModules draw(graphics);
-	auto                  key = draw.key;
-	key.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+	const auto&           key = draw.key;
 	NoImageHeap           heap;
 	struct Restore {
 		GraphicContext& graphics;
@@ -1849,8 +1849,7 @@ void RebuildGraphicsApplicationCache(GraphicContext& graphics) {
 void CacheOnlyGraphicsLinksSkipAdmission(GraphicContext& graphics) {
 	if (!graphics.pipeline_library_enabled || !graphics.pipeline_cache_lookup_enabled) return;
 	const GraphicsModules draw(graphics);
-	auto key = draw.key;
-	key.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+	const auto& key = draw.key;
 	NoImageHeap heap;
 	struct Restore {
 		const PFN_vkCreateGraphicsPipelines create = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
@@ -1968,8 +1967,7 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 	graphics.compute_pipeline_binaries = false;
 
 	const GraphicsModules draw(graphics);
-	auto                  key  = draw.key;
-	key.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+	const auto&           key  = draw.key;
 	NoImageHeap heap;
 
 	PipelineCache::Pipeline whole_layout;
