@@ -1443,6 +1443,10 @@ uint32_t EmitNarrowImageAtomic(ValueEmitContext& ctx, const IR::Inst& inst, uint
 		if (paired_cube && kinds / 2u < 2u) return std::nullopt;
 		const auto& first = state.program.info.images[image.indirect_resources[1u]];
 		if (ImageDimensionInfoFor(first.dimension).multisampled != 0u) return std::nullopt;
+		if (image.conversion_format != Prospero::BufferFormat::kInvalid || image.skip_degamma ||
+		    image.srgb_decode != Prospero::BufferFormat::kInvalid) {
+			return std::nullopt;
+		}
 		for (uint32_t i = 1u; i < image.indirect_resources.size(); ++i) {
 			const auto& cand = state.program.info.images[image.indirect_resources[i]];
 			if (cand.conversion_format != Prospero::BufferFormat::kInvalid || cand.skip_degamma ||
