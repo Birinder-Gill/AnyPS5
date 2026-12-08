@@ -35,19 +35,34 @@ struct RendererPipelineCache {
 	bool                  saved_on_disk = false;
 };
 
+std::mutex g_renderer_save_mutex;
 std::mutex g_renderer_cache_mutex;
 std::unordered_map<VkDevice, RendererPipelineCache> g_renderer_caches;
 
 bool PipelineAuditEnabled();
 
-void SaveRendererPipelineCache(vk::Device device, const RendererPipelineCache& cache) {
-	static std::mutex save_mutex;
-	const std::scoped_lock lock(save_mutex);
-	size_t size = 0;
-	if (device.getPipelineCacheData(cache.cache, &size, nullptr) != vk::Result::eSuccess || size == 0) return;
-	std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[size]);
-	if (!bytes) return;
-	if (device.getPipelineCacheData(cache.cache, &size, bytes.get()) != vk::Result::eSuccess || size == 0) return;
+void SaveRendererPipelineCache(vk::Device device) {
+	const std::scoped_lock lock(g_renderer_save_mutex);
+	RendererPipelineCache cache;
+	{
+		const std::scoped_lock cache_lock(g_renderer_cache_mutex);
+		const auto found = g_renderer_caches.find(static_cast<VkDevice>(device));
+		if (found == g_renderer_caches.end() || !found->second.cache) return;
+		cache = found->second;
+	}
+	size_t                     size = 0;
+	std::unique_ptr<uint8_t[]> bytes;
+	vk::Result                 query = vk::Result::eIncomplete;
+	for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+		size  = 0;
+		query = device.getPipelineCacheData(cache.cache, &size, nullptr);
+		if (query != vk::Result::eSuccess || size == 0) return;
+		bytes.reset(new (std::nothrow) uint8_t[size]);
+		if (!bytes) return;
+		query = device.getPipelineCacheData(cache.cache, &size, bytes.get());
+		if (query != vk::Result::eIncomplete) break;
+	}
+	if (query != vk::Result::eSuccess || size == 0) return;
 	const uint64_t hash = XXH3_64bits(bytes.get(), size);
 	if (cache.saved_on_disk && size == cache.saved_size && hash == cache.saved_hash) return;
 	std::error_code error;
@@ -108,7 +123,7 @@ vk::Result CreateRendererPipeline(vk::Device device, vk::PipelineCache cache, co
 			size_t size = 0;
 			if (device.getPipelineCacheData(renderer.cache, &size, nullptr) == vk::Result::eSuccess &&
 			    size > renderer.empty_size) {
-				SaveRendererPipelineCache(device, renderer);
+				SaveRendererPipelineCache(device);
 				return result;
 			}
 			device.destroyPipeline(std::exchange(handle, {}), nullptr);
@@ -119,7 +134,7 @@ vk::Result CreateRendererPipeline(vk::Device device, vk::PipelineCache cache, co
 	if (result == vk::Result::eErrorDeviceLost) return result;
 	if (handle) device.destroyPipeline(std::exchange(handle, {}), nullptr);
 	const auto compiled = create(renderer.cache, info);
-	if (renderer.cache && compiled == vk::Result::eSuccess && handle) SaveRendererPipelineCache(device, renderer);
+	if (renderer.cache && compiled == vk::Result::eSuccess && handle) SaveRendererPipelineCache(device);
 	return compiled;
 }
 
@@ -368,7 +383,7 @@ void OpenRendererPipelineCache(vk::Device device, const vk::PhysicalDeviceProper
 }
 
 void CloseRendererPipelineCache(vk::Device device) {
-	const std::scoped_lock lock(g_renderer_cache_mutex);
+	const std::scoped_lock lock(g_renderer_save_mutex, g_renderer_cache_mutex);
 	const auto found = g_renderer_caches.find(static_cast<VkDevice>(device));
 	if (found == g_renderer_caches.end()) return;
 	Destroy(device, found->second.cache);
