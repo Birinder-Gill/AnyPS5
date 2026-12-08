@@ -695,7 +695,11 @@ int Teardown() {
 		std::printf("%s: skipped, %s\n", Name, why.c_str());
 		return SkippedExit;
 	}
-	GuestMirror mirror(gpu.graphics);
+	const uint64_t                space = gpu.graphics.physical_device_properties.limits.sparseAddressSpaceSize;
+	const std::array<uint64_t, 1> fitted {std::min<uint64_t>(4 * GiB, space & ~(GiB - 1))};
+	const bool                    small = space < std::ranges::min(GuestMirror::DefaultSizes);
+	GuestMirror mirror(gpu.graphics,
+	                   small ? std::span<const uint64_t>(fitted) : std::span<const uint64_t>(GuestMirror::DefaultSizes));
 	if (!mirror.Available()) {
 		std::printf("%s: teardown skipped, %s\n", Name, mirror.Description().c_str());
 		return SkippedExit;
