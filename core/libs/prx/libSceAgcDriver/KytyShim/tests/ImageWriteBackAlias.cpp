@@ -1598,8 +1598,13 @@ const char* CheckAliasedCandidateColorClear(GraphicContext& graphics) {
 	           watch_aliases.ranges[0].size != Slice || !renderer.WatchedSpan(meta2, Slice, &watch_first, &watch_end)) {
 		failure = "aliased candidate DCC clear did not report ColorClearApplied";
 	}
-	(void)image.GetBarriers(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead,
-	                      vk::PipelineStageFlagBits2::eFragmentShader, std::nullopt);
+	const auto read_barriers = image.GetBarriers(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+	                                             vk::PipelineStageFlagBits2::eFragmentShader, std::nullopt);
+	if (!read_barriers.empty()) {
+		vk::DependencyInfo read_dependency {};
+		read_dependency.setImageMemoryBarriers(read_barriers);
+		scheduler.Current().Handle().pipelineBarrier2(read_dependency);
+	}
 	fast_cpu = false;
 	watch_aliases = {};
 	if (failure == nullptr &&
