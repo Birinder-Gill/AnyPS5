@@ -110,6 +110,7 @@ public:
 
 	void MarkCpuDirty() {
 		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_relaxed);
+		if (m_gpu_modified) m_gpu_overwritten_by_cpu = true;
 		m_cpu_dirty       = true;
 		m_maybe_cpu_dirty = false;
 		DropPartialDirty();
@@ -181,17 +182,31 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
+	[[nodiscard]] bool HasGpuContent() const noexcept { return m_gpu_modified && !m_dcc_clear_only; }
 	void               MarkGpuModified() noexcept {
+		m_gpu_overwritten_by_cpu = false;
+		m_dcc_clear_only         = false;
 		if (!m_gpu_modified) {
 			m_gpu_modified = true;
 			StateChanged();
 		}
 	}
 	void ClearGpuModified() noexcept {
+		m_gpu_overwritten_by_cpu = false;
+		m_dcc_clear_only         = false;
 		if (m_gpu_modified) {
 			m_gpu_modified = false;
+			gpu_cleared_epoch.fetch_add(1u, std::memory_order_release);
 			StateChanged();
 		}
+	}
+	void MarkDccClearOnly() noexcept {
+		if (m_gpu_modified) m_dcc_clear_only = true;
+	}
+	bool ConsumeGpuOverwrittenByCpu() noexcept {
+		const bool overwritten   = m_gpu_overwritten_by_cpu;
+		m_gpu_overwritten_by_cpu = false;
+		return overwritten;
 	}
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
@@ -258,6 +273,9 @@ public:
 	}
 	[[nodiscard]] static uint64_t DccWatchedChangeEpoch() noexcept {
 		return dcc_watched_change_epoch.load(std::memory_order_acquire);
+	}
+	[[nodiscard]] static uint64_t GpuClearedEpoch() noexcept {
+		return gpu_cleared_epoch.load(std::memory_order_acquire);
 	}
 	void NotifyDccClearWatched() const noexcept {
 		if (dcc_clear_watched.load(std::memory_order_seq_cst) &&
@@ -329,6 +347,7 @@ public:
 	}
 	static inline std::atomic<uint64_t> state_epoch {0};
 	static inline std::atomic<uint64_t> dcc_watched_change_epoch {0};
+	static inline std::atomic<uint64_t> gpu_cleared_epoch {0};
 	static inline ImageChangeJournal    change_journal;
 	[[nodiscard]] static uint64_t       StateEpoch() noexcept { return state_epoch.load(std::memory_order_relaxed); }
 	void HeapChanged() const {
@@ -408,8 +427,10 @@ private:
 	bool              m_maybe_cpu_dirty = false;
 	bool              m_partial_dirty   = false;
 	std::vector<std::pair<uint64_t, uint64_t>> m_dirty_ranges;
-	bool              m_gpu_modified    = false;
-	bool              m_buffer_modified = false;
+	bool              m_gpu_modified           = false;
+	bool              m_gpu_overwritten_by_cpu = false;
+	bool              m_dcc_clear_only         = false;
+	bool              m_buffer_modified        = false;
 
 	inline static std::atomic<uint64_t> s_next_serial {0};
 	inline static std::atomic<uint64_t> s_cpu_dirty_epoch {1};
