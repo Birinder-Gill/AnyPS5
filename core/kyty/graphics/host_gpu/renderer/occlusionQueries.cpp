@@ -174,19 +174,50 @@ void OcclusionQueries::OnFrame() {
 		}
 	}
 	auto& scheduler = m_context.GetCommandScheduler();
-	if (tick != 0 && !scheduler.GetMasterSemaphore().IsFree(tick)) {
-		KYTY_FRAME_STAGE(Query);
-		scheduler.Wait(tick);
+	if (tick != 0) {
+		if (!scheduler.GetMasterSemaphore().IsFree(tick)) {
+			KYTY_FRAME_STAGE(Query);
+			scheduler.Wait(tick);
+		}
+		scheduler.WaitPriorityOperations(tick);
 	}
 	m_frame++;
 	PublishCompleted(true);
 }
 
 void OcclusionQueries::PublishCompleted(bool refresh) {
-	auto&           master = m_context.GetCommandScheduler().GetMasterSemaphore();
+	auto&           scheduler = m_context.GetCommandScheduler();
+	auto&           master    = scheduler.GetMasterSemaphore();
 	std::lock_guard lock(m_mutex);
 	size_t          count = 0;
 	while (count < m_pending.size()) {
+		if (!master.IsFree(m_pending[count].tick)) {
+			if (!refresh) {
+				break;
+			}
+			master.Refresh();
+			refresh = false;
+			continue;
+		}
+		if (scheduler.PriorityOperationsPendingThrough(m_pending[count].tick)) {
+			break;
+		}
+		count++;
+	}
+	if (count != 0) {
+		PublishFront(count);
+	}
+	if (!m_holds.empty()) {
+		ReleaseSlots(m_published_slot);
+	}
+}
+
+void OcclusionQueries::PublishUpTo(uint64_t max_seq) {
+	auto&           master  = m_context.GetCommandScheduler().GetMasterSemaphore();
+	std::lock_guard lock(m_mutex);
+	bool            refresh = true;
+	size_t          count   = 0;
+	while (count < m_pending.size() && m_pending[count].seq <= max_seq) {
 		if (!master.IsFree(m_pending[count].tick)) {
 			if (!refresh) {
 				break;
@@ -234,11 +265,8 @@ void OcclusionQueries::Dump(CommandScheduler& scheduler, uint64_t address) {
 		    {.dump = m_segments.OnDump(address), .tick = tick, .frame = m_frame, .seq = seq});
 	}
 	NotePendingPages(address, seq);
-	if (tick != m_completion_tick) {
-		m_completion_tick = tick;
-		scheduler.DeferPriorityOperation([this] { PublishCompleted(true); }, address,
-		                                 OcclusionCounters::DumpSize);
-	}
+	scheduler.DeferPriorityOperation([this, seq] { PublishUpTo(seq); }, address,
+	                                 OcclusionCounters::DumpSize);
 	PublishCompleted(false);
 	if (m_segments.Counting() && buffer.IsRendering()) {
 		EXIT_IF(!m_rendering);
@@ -389,6 +417,7 @@ void OcclusionQueries::WaitAndPublish(uint64_t tick) {
 	if (!scheduler.GetMasterSemaphore().IsFree(tick)) {
 		scheduler.Wait(tick);
 	}
+	scheduler.WaitPriorityOperations(tick);
 	PublishCompleted(true);
 }
 

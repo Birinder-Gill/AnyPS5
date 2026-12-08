@@ -608,10 +608,11 @@ private:
 	GuestPageFilter                                                     m_dcc_watched_filter;
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
-	uint64_t                                                            m_held_serial         = 0;
-	uint64_t                                                            m_held_image_epoch    = 0;
-	uint64_t                                                            m_held_mapping_epoch  = 0;
-	uint64_t                                                            m_held_backing_epoch  = 0;
+	uint64_t                                                            m_held_serial            = 0;
+	uint64_t                                                            m_held_image_epoch       = 0;
+	uint64_t                                                            m_held_mapping_epoch     = 0;
+	uint64_t                                                            m_held_backing_epoch     = 0;
+	uint64_t                                                            m_held_gpu_cleared_epoch = 0;
 	bool                                                                m_held_dirty          = false;
 	bool                                                                m_held_has_unsoled    = false;
 	GuestPageFilter                                                     m_held_filter;
@@ -693,6 +694,7 @@ private:
 	std::array<uint64_t, static_cast<size_t>(Decline::Count)>           m_declines {};
 
 	friend struct ImageHeapTestAccess;
+	friend struct ImageHeapHeldTestAccess;
 	friend struct ImageHeapReadsTestAccess;
 	friend struct ImageHeapBudgetTestAccess;
 

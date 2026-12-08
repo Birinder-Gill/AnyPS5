@@ -2304,7 +2304,7 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
                                                ImageId image, uint64_t mappings, uint64_t backing) {
 	const auto& info = desc.info;
 	Discovery   last {index, m_elements[index].generation, info.data, info.metadata.range, 0, mappings, backing, {}};
-	if (info.data.Empty() || info.IsDepth() || info.HasStencil() || (!image && info.IsBlock())) return last;
+	if (info.data.Empty() || info.IsDepth() || info.HasStencil()) return last;
 	if (m_elements[index].speculative &&
 	    (!LibKernel::Memory::IsBackingReadable(info.data.address, info.data.size) ||
 	     (info.HasMetadata() && !info.metadata.range.Valid()))) return last;
@@ -2313,21 +2313,26 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 	uint32_t count = 0;
 	textures.ForEachImageInRegion(info.data.address, info.data.size, [&](ImageId id, Image& owner) {
 		++count;
-		if (owner.depth_id || owner.info.IsDepth() || owner.info.HasStencil() || (!image && owner.info.IsBlock())) return;
+		if (owner.depth_id) return;
 		if (image) {
+			if (owner.info.IsDepth() || owner.info.HasStencil()) return;
 			if (id == image &&
 			    (TextureCache::SameBacking(owner.info, info, false) ||
 			     (desc.type == TextureCache::BindingType::Texture &&
 			      TextureCache::PromotedR8Serves(owner.info, info)))) {
 				last.sole_image = id;
 			}
-		} else if (desc.heap && owner.heap_refs.load(std::memory_order_relaxed) != 0u &&
+		} else if (!owner.info.HasStencil() && !owner.info.IsBlock() && desc.heap &&
+		           owner.heap_refs.load(std::memory_order_relaxed) != 0u &&
 		           owner.info.data.address == info.data.address && owner.info.type == info.type &&
-		           owner.info.extent != info.extent) {
+		           owner.info.extent != info.extent &&
+		           (owner.HasGpuContent() || owner.binding.is_target ||
+		            owner.binding.shader_write) &&
+		           !(info.IsBlock() && owner.info.BlockExtent() == info.BlockExtent())) {
 			last.sole_image = id;
 		}
 	});
-	if (count != 1u) last.sole_image = {};
+	if (image && count != 1u) last.sole_image = {};
 	last.image_epoch = textures.ImageSetEpoch();
 	return last;
 }
@@ -2760,8 +2765,14 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (element.evicting) return false;
 		bool settled = false;
 		bool watched = false;
-		const bool kept = dcc != nullptr ? ReuseDcc(*dcc, settled, watched, cache) :
-		    RangeUnchanged(last, cache) && textures.m_slot_images[last.sole_image].heap_refs.load(std::memory_order_relaxed) != 0;
+		const bool kept = dcc != nullptr ? ReuseDcc(*dcc, settled, watched, cache) : [&] {
+			if (!RangeUnchanged(last, cache)) return false;
+			Common::ScopedLock lock {textures.m_lock};
+			const auto* holder = textures.m_slot_images.try_get(last.sole_image);
+			return last.image_epoch == textures.ImageSetEpoch() && holder != nullptr && holder->registered &&
+			       holder->heap_refs.load(std::memory_order_relaxed) != 0 &&
+			       (holder->HasGpuContent() || holder->binding.is_target || holder->binding.shader_write);
+		}();
 		if (settled_out != nullptr) *settled_out = settled;
 		if (watched_out != nullptr) *watched_out = watched;
 		if (kept && !m_verify_discovery) return false;
@@ -3215,17 +3226,20 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		m_dcc_active.insert(m_dcc_active.end(), std::make_move_iterator(demoted.begin()),
 		                    std::make_move_iterator(demoted.end()));
 	}
-	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
-	    m_held_serial != serial || m_held_dirty) {
+	if (const auto serial = Image::serials.load(std::memory_order_relaxed),
+	               gpu_cleared_epoch = Image::GpuClearedEpoch();
+	    m_held_serial != serial || m_held_gpu_cleared_epoch != gpu_cleared_epoch || m_held_dirty) {
 		const auto image_epoch   = textures.ImageSetEpoch();
 		const auto mapping_epoch = m_context.MappingEpoch();
 		const auto backing_epoch = LibKernel::Memory::BackingEpoch();
 		bool       skip_held     = false;
 		if (m_held.empty()) {
-			skip_held          = true;
-			m_held_dirty       = false;
-			m_held_has_unsoled = false;
-		} else if (!m_verify_discovery && !m_held_dirty && !m_held_has_unsoled && !m_held_filter.Empty()) {
+			skip_held                = true;
+			m_held_dirty             = false;
+			m_held_has_unsoled       = false;
+			m_held_gpu_cleared_epoch = gpu_cleared_epoch;
+		} else if (!m_verify_discovery && !m_held_dirty && !m_held_has_unsoled && !m_held_filter.Empty() &&
+		           gpu_cleared_epoch == m_held_gpu_cleared_epoch) {
 			if (image_epoch != m_held_image_epoch) {
 				bool       overlaps = false;
 				const bool known    = textures.ForEachImageSetChangeSince(
@@ -3264,17 +3278,20 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		} else {
 			++m_rebind_stats.held_scans;
 			cost.held += m_held.size();
-			const auto pre_img = textures.ImageSetEpoch();
-			const auto pre_map = m_context.MappingEpoch();
-			const auto pre_bak = LibKernel::Memory::BackingEpoch();
-			m_held_dirty       = false;
+			const auto pre_img         = textures.ImageSetEpoch();
+			const auto pre_map         = m_context.MappingEpoch();
+			const auto pre_bak         = LibKernel::Memory::BackingEpoch();
+			const auto pre_gpu_cleared = Image::GpuClearedEpoch();
+			m_held_dirty               = false;
 			std::erase_if(m_held, [&](Discovery& entry) { return retry(entry, nullptr, nullptr, &epoch_cache); });
 			RebuildHeldBounds();
-			m_held_image_epoch   = pre_img;
-			m_held_mapping_epoch = pre_map;
-			m_held_backing_epoch = pre_bak;
+			m_held_image_epoch       = pre_img;
+			m_held_mapping_epoch     = pre_map;
+			m_held_backing_epoch     = pre_bak;
+			m_held_gpu_cleared_epoch = pre_gpu_cleared;
 			if (textures.ImageSetEpoch() != pre_img || m_context.MappingEpoch() != pre_map ||
-			    LibKernel::Memory::BackingEpoch() != pre_bak) {
+			    LibKernel::Memory::BackingEpoch() != pre_bak ||
+			    Image::GpuClearedEpoch() != pre_gpu_cleared) {
 				m_held_dirty = true;
 			}
 		}
@@ -3327,17 +3344,20 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (binding.declined) {
 			m_declined.push_back(index);
 		} else if (!binding.desc.info.data.Empty()) {
-			const auto push_img = textures.ImageSetEpoch();
-			const auto push_map = m_context.MappingEpoch();
-			const auto push_bak = LibKernel::Memory::BackingEpoch();
+			const auto push_img         = textures.ImageSetEpoch();
+			const auto push_map         = m_context.MappingEpoch();
+			const auto push_bak         = LibKernel::Memory::BackingEpoch();
+			const auto push_gpu_cleared = Image::GpuClearedEpoch();
 			if (m_held.empty()) {
-				m_held_image_epoch   = push_img;
-				m_held_mapping_epoch = push_map;
-				m_held_backing_epoch = push_bak;
-				m_held_dirty         = false;
-				m_held_has_unsoled   = false;
+				m_held_image_epoch       = push_img;
+				m_held_mapping_epoch     = push_map;
+				m_held_backing_epoch     = push_bak;
+				m_held_gpu_cleared_epoch = push_gpu_cleared;
+				m_held_dirty             = false;
+				m_held_has_unsoled       = false;
 			} else if (push_img != m_held_image_epoch || push_map != m_held_mapping_epoch ||
-			           push_bak != m_held_backing_epoch) {
+			           push_bak != m_held_backing_epoch ||
+			           push_gpu_cleared != m_held_gpu_cleared_epoch) {
 				m_held_dirty = true;
 			}
 			m_held.push_back(RecordDiscovery(index, binding.desc, {}, mappings, backing));

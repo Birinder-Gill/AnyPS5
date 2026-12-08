@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "kernel/memory.h"
@@ -24,6 +25,30 @@
 #include <functional>
 #include <string>
 #include <vector>
+
+namespace Libs::Graphics {
+
+struct ImageHeapHeldTestAccess {
+	static uint32_t LiveSlot(const ImageHeap& heap, const ShaderRecompiler::IR::DescriptorValue& value) {
+		for (const auto& [key, slot]: heap.m_index) {
+			if (key.value == value) return slot;
+		}
+		return 0u;
+	}
+	static ImageId BoundImage(const ImageHeap& heap, const ShaderRecompiler::IR::DescriptorValue& value) {
+		const auto slot = LiveSlot(heap, value);
+		return slot != 0u ? heap.m_elements[slot].image : ImageId {};
+	}
+	static size_t   HeldCount(const ImageHeap& heap) { return heap.m_held.size(); }
+	static bool     CanReuseHeld(ImageHeap& heap) {
+		return heap.m_held.size() == 1u && heap.RangeUnchanged(heap.m_held.front());
+	}
+	static uint64_t HeldSkips(const ImageHeap& heap) { return heap.m_rebind_stats.held_skips; }
+	static uint64_t HeldScans(const ImageHeap& heap) { return heap.m_rebind_stats.held_scans; }
+	static uint64_t Resolves(const ImageHeap& heap) { return heap.m_cost_total.resolves + heap.m_cost.resolves; }
+};
+
+}
 
 namespace {
 
@@ -289,7 +314,10 @@ void CheckHeldExtents(Fixture& fixture, const IR::ImageResource& root) {
 		auto&      owner = textures.GetImage(held.image_id);
 		owner.heap_refs.store(1u, std::memory_order_relaxed);
 		fixture.held.push_back(held.image_id);
-		if (gpu_written) owner.MarkGpuModified();
+		if (gpu_written) {
+			owner.usage.render_target = true;
+			owner.MarkGpuModified();
+		}
 		WriteGuest(fixture, texture.address, bytes, 0x1234u);
 		const auto binding = fixture.Resolve(Path::HeapTable, root, texture);
 		if (g_verbose) {
@@ -299,6 +327,12 @@ void CheckHeldExtents(Fixture& fixture, const IR::ImageResource& root) {
 		}
 		if (gpu_written) {
 			Check(!binding.image_id, "a GPU-written heap image of another extent still holds its address");
+			textures.UpdateImage(held.image_id);
+			Check(!textures.GetImage(held.image_id).IsGpuModified(),
+			      "full CPU upload clears gpu-modified state on held image");
+			const auto after = fixture.Resolve(Path::HeapTable, root, texture);
+			Check(after.image_id && after.image_id != held.image_id,
+			      "the texture binds its own image once the held image is refreshed by CPU write");
 			continue;
 		}
 		Check(binding.image_id && binding.image_id != held.image_id,
@@ -380,6 +414,158 @@ void CheckNonAttachmentViewUsage(Fixture& fixture, const IR::ImageResource& colo
 		Check(static_cast<bool>(image.FindView(srgb_view)),
 		      "R8Srgb view creates cleanly over a color-attachment R8Unorm image");
 	}
+}
+
+void CheckMultiOverlapHeld(GraphicContext& graphics, uint64_t address, uint64_t bytes,
+                           const IR::ImageResource& color, bool bc) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	const auto data     = (address + 0xffffu) & ~uint64_t {0xffffu};
+
+	const Texture holder_tex {.address = data, .format = Prospero::BufferFormat::k8_8_8_8UNorm};
+	auto          holder_val = Value(holder_tex);
+	const auto    holder_id =
+	    executor.ResolveTexture(IR::ImageHeapResource(color, IR::ImageHeapKind(color, holder_val)), holder_val).image_id;
+	Check(static_cast<bool>(holder_id), "multi-overlap held test binds the holder image");
+	if (holder_id) textures.GetImage(holder_id).MarkGpuModified();
+
+	const Texture other_tex {.address = data + 0x40000u, .format = Prospero::BufferFormat::k8_8_8_8UNorm};
+	auto          other_val = Value(other_tex);
+	const auto    other_id =
+	    executor.ResolveTexture(IR::ImageHeapResource(color, IR::ImageHeapKind(color, other_val)), other_val).image_id;
+	Check(static_cast<bool>(other_id), "multi-overlap held test binds a second image inside the held range");
+
+	const Texture held_tex {.address = data,
+	                        .format  = bc ? Prospero::BufferFormat::kBc5UNorm : Prospero::BufferFormat::k8_8_8_8UNorm,
+	                        .width   = 1024u,
+	                        .height  = 1024u};
+	const auto    held_val = Value(held_tex);
+
+	IR::ImageResource root;
+	root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	std::array        values {holder_val, held_val};
+	IR::ImageHeapView view;
+	heap.BeginDraw();
+	Check(heap.AcquireList({.owner = &values, .root = &root, .values = values}, view),
+	      "multi-overlap held test admits list");
+	heap.Rebind(executor);
+	Check(ImageHeapHeldTestAccess::BoundImage(heap, holder_val) == holder_id &&
+	          !ImageHeapHeldTestAccess::BoundImage(heap, held_val),
+	      "GPU-written holder keeps overlapping large texture held even with multiple overlaps");
+	Check(ImageHeapHeldTestAccess::HeldCount(heap) == 1u && ImageHeapHeldTestAccess::CanReuseHeld(heap),
+	      "multi-overlap held entry retains its sole_image holder");
+
+	const auto resolves_before   = ImageHeapHeldTestAccess::Resolves(heap);
+	const auto held_skips_before = ImageHeapHeldTestAccess::HeldSkips(heap);
+	const auto held_scans_before = ImageHeapHeldTestAccess::HeldScans(heap);
+	for (uint32_t i = 0; i < 4u; ++i) {
+		const Texture unrelated {.address = data + 0x400000u + uint64_t {i} * 0x20000u,
+		                         .format  = Prospero::BufferFormat::k8_8_8_8UNorm};
+		auto          unrelated_val = Value(unrelated);
+		Check(static_cast<bool>(executor.ResolveTexture(
+		          IR::ImageHeapResource(color, IR::ImageHeapKind(color, unrelated_val)), unrelated_val)
+		                            .image_id),
+		      "multi-overlap held test inserts unrelated image outside held bounds");
+		heap.Rebind(executor);
+	}
+	Check(ImageHeapHeldTestAccess::HeldSkips(heap) > held_skips_before &&
+	          ImageHeapHeldTestAccess::HeldScans(heap) == held_scans_before &&
+	          ImageHeapHeldTestAccess::Resolves(heap) == resolves_before &&
+	          !ImageHeapHeldTestAccess::BoundImage(heap, held_val),
+	      "unrelated image insertions skip rescanning and re-resolving the multi-overlap held entry");
+
+	if (holder_id) {
+		const auto holder_size = textures.GetImage(holder_id).info.data.size;
+		textures.InvalidateMemoryFromGPU(data, holder_size);
+		Check(!textures.GetImage(holder_id).IsGpuModified(),
+		      "InvalidateMemoryFromGPU clears gpu-modified state on holder");
+	}
+	heap.Rebind(executor);
+	Check(ImageHeapHeldTestAccess::Resolves(heap) > resolves_before &&
+	          static_cast<bool>(ImageHeapHeldTestAccess::BoundImage(heap, held_val)),
+	      "ClearGpuModified via GpuClearedEpoch wakes held scan and binds previously held multi-overlap texture");
+
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
+}
+
+void CheckSpeculativeDccClearDoesNotHoldExtent(GraphicContext& graphics, uint64_t address, uint64_t bytes,
+                                              const IR::ImageResource& color) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	const auto data     = (address + 0x1ffffu) & ~uint64_t {0xffffu};
+	const auto metadata = data + 0x20000u;
+
+	const Texture dcc_tex {.address = data,
+	                       .format  = Prospero::BufferFormat::k8_8_8_8UNorm,
+	                       .tile    = Prospero::TileMode::kRenderTarget,
+	                       .width   = 64u,
+	                       .height  = 64u};
+	auto          dcc_val = Value(dcc_tex);
+	dcc_val.dwords[6]     = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+	dcc_val.dwords[7]     = static_cast<uint32_t>(metadata >> 16u);
+	std::array<uint8_t, 4096> codes;
+	codes.fill(0xffu);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+
+	const auto dcc_id =
+	    executor.ResolveTexture(IR::ImageHeapResource(color, IR::ImageHeapKind(color, dcc_val)), dcc_val).image_id;
+	Check(static_cast<bool>(dcc_id), "speculative DCC test binds the initial DCC image");
+	if (dcc_id) textures.GetImage(dcc_id).MarkGpuModified();
+
+	const Texture held1 {.address = data, .format = Prospero::BufferFormat::k8_8_8_8UNorm, .width = 128u, .height = 128u};
+	const auto    held1_val = Value(held1);
+	IR::ImageResource root;
+	root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	std::array        values {dcc_val, held1_val};
+	IR::ImageHeapView view;
+	heap.BeginDraw();
+	Check(heap.AcquireList({.owner = &values, .root = &root, .values = values}, view),
+	      "speculative DCC test admits initial list");
+	heap.Rebind(executor);
+	Check(ImageHeapHeldTestAccess::BoundImage(heap, dcc_val) == dcc_id &&
+	          !ImageHeapHeldTestAccess::BoundImage(heap, held1_val),
+	      "GPU-modified DCC image holds overlapping extent before CPU overwrite");
+
+	std::vector<uint8_t> pixels(0x10000u, 0x5au);
+	Libs::LibKernel::Memory::WriteBacking(data, pixels.data(), pixels.size());
+	(void)renderer.InvalidateMemory(data, pixels.size());
+	codes.fill(0x00u);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	renderer.GetBufferCache().InvalidateMemory(metadata, codes.size());
+
+	heap.Rebind(executor);
+	if (dcc_id) {
+		const auto& dcc_image = textures.GetImage(dcc_id);
+		Check(dcc_image.IsGpuModified() && !dcc_image.HasGpuContent(),
+		      "speculative DCC clear after CPU upload sets IsGpuModified without HasGpuContent");
+	}
+	Check(static_cast<bool>(ImageHeapHeldTestAccess::BoundImage(heap, held1_val)),
+	      "held extent unblocks after CPU overwrite of DCC holder");
+
+	Texture held2 {.address = data, .format = Prospero::BufferFormat::k8_8_8_8UNorm, .width = 256u, .height = 256u};
+	auto    held2_val = Value(held2);
+	const auto profile = IR::ImageTableHeapProfile(color, false);
+	const auto direct  = executor.ResolveTexture(IR::ImageTableHeapResource(profile, held2_val), held2_val, true);
+	Check(static_cast<bool>(direct.image_id),
+	      "speculative DCC clear on existing image does not refuse new extent at same address");
+
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
 }
 
 int Replay() {
@@ -530,6 +716,8 @@ int Replay() {
 			target.binding.is_target = false;
 		}
 	}
+	CheckMultiOverlapHeld(gpu.graphics, base, bytes - (base - mapped), color, bc);
+	CheckSpeculativeDccClearDoesNotHoldExtent(gpu.graphics, base, bytes - (base - mapped), color);
 
 	Check(sceKernelMunmap(mapped, bytes) == 0, "unmap test backing");
 	if (g_failures != 0) {
