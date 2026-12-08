@@ -3016,9 +3016,8 @@ bool PipelineCache::InitializeDriverCache() {
 			PipelineCacheLog("Vulkan pipeline binaries: {}",
 			                 Common::PathToString(m_graphics.compute_pipeline_binary_directory));
 		}
-		if (!PipelineBinariesUsable(m_graphics)) {
-			m_driver_cache_path = DriverCachePath(title_id, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)));
-		}
+		m_driver_cache_path = DriverCachePath(
+		    title_id, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)));
 	}
 #else
 	m_driver_cache_path     = PipelineCacheDirectory() / (title_id + ".bin");
