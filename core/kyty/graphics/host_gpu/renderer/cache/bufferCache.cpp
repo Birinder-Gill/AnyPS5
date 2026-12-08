@@ -2844,6 +2844,9 @@ void BufferCache::CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noex
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr, uint64_t size, bool is_written,
                                                                   bool is_texel_buffer, ObtainFrom from, HeapWriteSource writer) {
+	if (m_resources != nullptr && size != 0 && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(vaddr, size);
+	}
 	if (!is_written && size <= CACHING_PAGESIZE && from == ObtainFrom::Any &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		const auto window = m_scheduler.Context().GetRenderExecutor().DrawWindow();
@@ -2981,6 +2984,9 @@ bool BufferCache::PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size) {
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeForImage(uint64_t vaddr, uint64_t size) {
 	if (m_guest_mirror->Holds(vaddr, size) && Holds(vaddr, size)) {
+		if (m_resources != nullptr && size != 0 && m_resources->HasReplayedWrites()) {
+			m_resources->ApplyReplayedWrites(vaddr, size);
+		}
 		m_guest_mirror->Use(vaddr, size);
 		(void)SynchronizeRange(vaddr, size, false, false);
 		return {m_storage.get(), m_storage->Offset(vaddr)};
@@ -3172,16 +3178,19 @@ uint64_t BufferCache::WriteTicks::Latest(uint64_t begin, uint64_t end) const {
 }
 
 void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick) {
+	if (m_resources != nullptr && bytes != 0 && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(address, bytes);
+	}
 	for (uint32_t offset = 0; offset < bytes; offset += sizeof(uint32_t)) {
 		m_wait_labels.insert_or_assign(address + offset, tick);
 	}
 }
 
 void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
-	MaterializePendingLabels(address, bytes);
 	if (m_resources != nullptr && bytes != 0 && m_resources->HasReplayedWrites()) {
 		m_resources->ApplyReplayedWrites(address, bytes);
 	}
+	MaterializePendingLabels(address, bytes);
 }
 
 void BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
@@ -3208,6 +3217,9 @@ void BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 }
 
 void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t size) {
+	if (m_resources != nullptr && size != 0 && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(address, size);
+	}
 	m_scheduler.Context().CollectHotPageWrites(address, size);
 	m_texture_cache.InvalidateMemoryFromGPU(address, size);
 	const auto [buffer, offset] = ObtainSynchronizedRange(address, size, true, true);
