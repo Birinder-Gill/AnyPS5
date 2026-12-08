@@ -2575,11 +2575,20 @@ uint32_t LoadRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const
 	return ConstructU32Composite(state, components, packed);
 }
 
+bool LiveFormatUsesLaneHalf(const EmitterState& state, uint32_t resource) {
+	return state.lane_count == 2u && state.program.stage == ShaderType::Compute &&
+	       (state.program.info.buffers[resource].packed_stride &
+	        (IR::RuntimeBufferAddressing | (1u << 20u))) != 0u;
+}
+
 std::optional<EmitterState::LiveFormatHelperKey> LiveFormatKeyFor(
     const EmitterState& state, const IR::MemoryInfo& mem, uint32_t components, bool is_store) {
 	if (state.program.table_mode || mem.kind != IR::ResourceKind::Buffer) return std::nullopt;
 	if (mem.resource >= state.program.info.buffers.size()) return std::nullopt;
 	const auto& buffer = state.program.info.buffers[mem.resource];
+	const auto buffer_count =
+	    state.program.bindings.descriptor_counts[static_cast<size_t>(IR::DescriptorBindingKind::Buffers)];
+	if (buffer.descriptor_index >= buffer_count) return std::nullopt;
 	if (buffer.indirect_root == mem.resource) return std::nullopt;
 	if (buffer.packed_stride == 0u && buffer.source < state.program.descriptor_sources.size() &&
 	    state.program.descriptor_sources[buffer.source].indirect_descriptor) {
@@ -2596,6 +2605,7 @@ std::optional<EmitterState::LiveFormatHelperKey> LiveFormatKeyFor(
 	    .components      = components,
 	    .data_bits       = mem.data_bits,
 	    .component_count = mem.component_count,
+	    .lane_half       = LiveFormatUsesLaneHalf(state, mem.resource) ? state.lane_half : 0u,
 	    .coherent        = mem.coherent,
 	    .idxen           = mem.idxen,
 	    .offen           = mem.offen,
@@ -3517,7 +3527,6 @@ void PrepareLiveFormatBindings(EmitterState& state) {
 	for (uint32_t binding = 0; binding < state.memory_formats.size(); ++binding) {
 		if (state.memory_formats[binding] != 0u) {
 			state.live_formats[binding] = LiveFormatFieldsForBinding(state, binding);
-		state.builder.BeginFunctionPrologue();
 		}
 	}
 }
@@ -3529,6 +3538,7 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 	const auto boolean = TypeBool(state);
 	const IR::Inst dummy_inst(IR::ValueOpcode::LoadBufferU32);
 	const auto saved_label = state.current_label;
+	const auto saved_lane_half = state.lane_half;
 	const auto saved_offsets = state.memory_byte_offsets;
 	const auto saved_sizes = state.memory_byte_sizes;
 	const auto saved_strides = state.memory_strides;
@@ -3537,6 +3547,7 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 	const auto saved_live = state.live_formats;
 	for (const auto& [key, count]: counts) {
 		if (count < 2u) continue;
+		state.lane_half = key.lane_half;
 		const auto& buffer = state.program.info.buffers[key.resource];
 		const auto binding = buffer.descriptor_index;
 		const auto function = state.builder.AllocateId();
@@ -3548,7 +3559,7 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 		    : state.builder.Type(spv::OpTypeFunction, result_type, u32, u32, u32, u32, boolean);
 		const auto name = std::string(key.is_store ? "store_live_formatted_b" : "load_live_formatted_b") +
 		                  std::to_string(binding) + "_" + std::to_string(key.data_bits) + "x" +
-		                  std::to_string(key.components);
+		                  std::to_string(key.components) + (key.lane_half != 0u ? "_h1" : "");
 		state.builder.AddName(function, name.c_str());
 		state.builder.AddFunction(spv::OpFunction, result_type, function, spv::FunctionControlDontInlineMask, signature);
 		const auto index = state.builder.AllocateId();
@@ -3635,6 +3646,7 @@ void EmitLiveFormatHelpers(ValueEmitContext& ctx,
 		state.builder.AddFunction(spv::OpFunctionEnd);
 	}
 	state.current_label = saved_label;
+	state.lane_half = saved_lane_half;
 	state.memory_byte_offsets = saved_offsets;
 	state.memory_byte_sizes = saved_sizes;
 	state.memory_strides = saved_strides;
@@ -3678,9 +3690,13 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 			}
 			if (memory.kind != IR::ResourceKind::Buffer) continue;
 			if (access == IR::BufferAccess::Read || access == IR::BufferAccess::Write) {
-				if (const auto key = LiveFormatKeyFor(state, memory, components, access == IR::BufferAccess::Write)) {
+				if (auto key = LiveFormatKeyFor(state, memory, components, access == IR::BufferAccess::Write)) {
 					if (++live_format_counts[*key] >= 2u) {
 						state.outline_live_format = true;
+					}
+					if (LiveFormatUsesLaneHalf(state, memory.resource)) {
+						key->lane_half = 1u;
+						++live_format_counts[*key];
 					}
 				}
 			}

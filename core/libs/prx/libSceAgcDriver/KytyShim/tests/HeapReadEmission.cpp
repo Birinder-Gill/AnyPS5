@@ -3,6 +3,7 @@
 #include "graphics/shader/shaderCompiler.h"
 
 #include <spirv-tools/libspirv.hpp>
+#include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 
 #include <algorithm>
@@ -1156,6 +1157,279 @@ void CheckImageHeapOutlining() {
 	            g_name, heap_calls, switches, compiled.spirv.size());
 }
 
+void CheckLiveFormattedOutliningDualLane() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 32;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0x34020082u,
+	    0x7e140500u,
+	    0x4a02020au,
+	    0xe00c1000u, 0x80000201u,
+	    0xe00c1010u, 0x80000601u,
+	    0xe00c1020u, 0x80000a01u,
+	    0xe00c1030u, 0x80000e01u,
+	    0xbf8c0000u,
+	    0xe01c1000u, 0x80010201u,
+	    0xe01c1010u, 0x80010601u,
+	    0xe01c1020u, 0x80010a01u,
+	    0xe01c1030u, 0x80010e01u,
+	    0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.wave_lane_pairs    = true;
+	options.shader_hash        = 0x51a3u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format8888 << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "live formatted dual-lane outlining: runtime compute buffer materializes");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty(), "live formatted dual-lane outlining: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "live formatted dual-lane outlining: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   load_h0 = 0, load_h1 = 0, store_h0 = 0, store_h1 = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpName || inst.words.size() < 3u) continue;
+		const auto name = ReadSpirvString(inst.words.subspan(2u));
+		if (name.starts_with("load_live_formatted_")) {
+			if (name.ends_with("_h1")) load_h1 = inst.words[1];
+			else load_h0 = inst.words[1];
+		}
+		if (name.starts_with("store_live_formatted_")) {
+			if (name.ends_with("_h1")) store_h1 = inst.words[1];
+			else store_h0 = inst.words[1];
+		}
+	}
+	Check(load_h0 != 0u && load_h1 != 0u, "live formatted dual-lane outlining: emits distinct half-0 and half-1 load helpers");
+	Check(store_h0 != 0u && store_h1 != 0u, "live formatted dual-lane outlining: emits distinct half-0 and half-1 store helpers");
+	size_t load_h0_calls = 0, load_h1_calls = 0, store_h0_calls = 0, store_h1_calls = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpFunctionCall || inst.words.size() < 4u) continue;
+		if (inst.words[3] == load_h0) ++load_h0_calls;
+		if (inst.words[3] == load_h1) ++load_h1_calls;
+		if (inst.words[3] == store_h0) ++store_h0_calls;
+		if (inst.words[3] == store_h1) ++store_h1_calls;
+	}
+	Check(load_h0_calls == 4u && load_h1_calls == 4u,
+	      "live formatted dual-lane outlining: calls each load half helper 4 times");
+	Check(store_h0_calls == 4u && store_h1_calls == 4u,
+	      "live formatted dual-lane outlining: calls each store half helper 4 times");
+	std::printf("%s: live formatted dual-lane outlining: load=%zu/%zu store=%zu/%zu words=%zu\n",
+	            g_name, load_h0_calls, load_h1_calls, store_h0_calls, store_h1_calls, compiled.spirv.size());
+}
+
+void CheckImageHeapOutliningD16() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0xf4080600u, 0xfa000100u, 0x7e080d00u, 0x060808f0u, 0x100808ffu, 0x3c800000u, 0x7e0a02f0u, 0x340c0084u,
+	    0x7e100280u, 0x7e120280u, 0x7e140280u, 0x7e160280u, 0xbe830380u, 0xbf0a0203u, 0xbf840022u, 0x8f248503u,
+	    0xf40c0200u, 0x48000000u, 0xbf8cc07fu,
+	    0xf09c0f08u, 0x80c20004u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x80c20005u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x80c20006u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x80c20007u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0x80038103u, 0xbf82ffdcu, 0xe0781000u, 0x80010806u, 0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x4eb2u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	options.generic_graphics   = true;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "image heap d16 outlining: fixture has one image read through a descriptor table");
+		return;
+	}
+	auto& indirect          = plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect->table_source  = plan.info.buffers.front().source;
+	indirect->table_scalar  = true;
+	indirect->table_array   = false;
+	indirect->table_maximum = 2u;
+	plan.info.images.front().dimension = Recompiler::Decoder::ImageDimension::Dim2DArray;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	IR::ResourceSpecialization shape;
+	plan.stage = ShaderType::Pixel;
+	const char* reason   = nullptr;
+	const bool  accepted = IR::GenericGraphicsShape(plan, shape, &reason);
+	plan.stage = ShaderType::Compute;
+	Check(accepted, std::string("image heap d16 outlining: generic form accepted: ") + (reason ? reason : ""));
+	if (!accepted) return;
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, shape, 0);
+	Check(!compiled.spirv.empty(), "image heap d16 outlining: the module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "image heap d16 outlining: the module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   heap_helper  = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpName && inst.words.size() >= 3u &&
+		    ReadSpirvString(inst.words.subspan(2u)) == "sample_image_heap") {
+			heap_helper = inst.words[1];
+		}
+	}
+	Check(heap_helper != 0u, "image heap d16 outlining: emits sample_image_heap helper");
+	size_t pack_half_in_helper = 0;
+	bool   in_helper           = false;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunction && inst.words.size() >= 3u && inst.words[2] == heap_helper) in_helper = true;
+		if (in_helper && inst.op == spv::OpExtInst && inst.words.size() >= 5u &&
+		    inst.words[4] == static_cast<uint32_t>(GLSLstd450PackHalf2x16)) {
+			++pack_half_in_helper;
+		}
+		if (in_helper && inst.op == spv::OpFunctionEnd) break;
+	}
+	Check(pack_half_in_helper >= 2u,
+	      "image heap d16 outlining: helper packs both D16 dwords for dmask 0xf");
+	std::printf("%s: image heap d16 outlining: pack_half_in_helper=%zu words=%zu\n",
+	            g_name, pack_half_in_helper, compiled.spirv.size());
+}
+
+void CheckImageHeapOutliningWaveSplit() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 32;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {
+	    0xf4080600u, 0xfa000100u, 0x7e080d00u, 0x060808f0u, 0x100808ffu, 0x3c800000u, 0x7e0a02f0u, 0x340c0084u,
+	    0x7e140500u, 0x4a0c0c0au,
+	    0x7e100280u, 0x7e120280u, 0x7e140280u, 0x7e160280u, 0xbe830380u, 0xbf0a0203u, 0xbf840022u, 0x8f248503u,
+	    0xf40c0200u, 0x48000000u, 0xbf8cc07fu,
+	    0xf09c0f08u, 0x00c20004u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x00c20005u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x00c20006u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0xf09c0f08u, 0x00c20007u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u, 0x3a14050au, 0x3a16070bu,
+	    0x80038103u, 0xbf82ffdcu, 0xe0781000u, 0x80010806u, 0xbf810000u,
+	};
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x4eb3u;
+	options.dump_ir            = false;
+	options.emit_debug_info    = true;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	options.generic_graphics   = true;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "image heap wave-split outlining: fixture has one image read through a descriptor table");
+		return;
+	}
+	auto& indirect          = plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect->table_source  = plan.info.buffers.front().source;
+	indirect->table_scalar  = true;
+	indirect->table_array   = false;
+	indirect->table_maximum = 2u;
+	plan.info.images.front().dimension = Recompiler::Decoder::ImageDimension::Dim2DArray;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	IR::ResourceSpecialization shape;
+	plan.stage = ShaderType::Pixel;
+	const char* reason   = nullptr;
+	const bool  accepted = IR::GenericGraphicsShape(plan, shape, &reason);
+	plan.stage = ShaderType::Compute;
+	Check(accepted, std::string("image heap wave-split outlining: generic form accepted: ") + (reason ? reason : ""));
+	if (!accepted) return;
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, shape, 0);
+	Check(!compiled.spirv.empty(), "image heap wave-split outlining: marked module compiles");
+	if (compiled.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(compiled.spirv, valid);
+	Check(valid, "image heap wave-split outlining: marked module validates: " + messages);
+	const auto instructions = Parse(compiled.spirv);
+	uint32_t   heap_helper  = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpName && inst.words.size() >= 3u &&
+		    ReadSpirvString(inst.words.subspan(2u)) == "sample_image_heap") {
+			heap_helper = inst.words[1];
+		}
+	}
+	Check(heap_helper != 0u, "image heap wave-split outlining: marked module emits sample_image_heap helper");
+	size_t heap_calls = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpFunctionCall && inst.words.size() >= 4u && inst.words[3] == heap_helper) ++heap_calls;
+	}
+	Check(heap_calls == 8u, "image heap wave-split outlining: marked module calls sample_image_heap 8 times in lane pairs");
+
+	auto direct_translated = Recompiler::TranslateProgram(source.decoded, options);
+	direct_translated.program.descriptor_sources[plan.info.images.front().source].indirect_descriptor.reset();
+	const auto direct_compiled = Recompiler::CompileProgram(std::move(direct_translated), options, shape, 0);
+	Check(!direct_compiled.spirv.empty(), "image heap wave-split outlining: direct heap module compiles");
+	if (direct_compiled.spirv.empty()) return;
+	bool       direct_valid    = false;
+	const auto direct_messages = ValidationMessages(direct_compiled.spirv, direct_valid);
+	Check(direct_valid, "image heap wave-split outlining: direct heap module validates: " + direct_messages);
+	const auto direct_insts = Parse(direct_compiled.spirv);
+	uint32_t   direct_helper = 0;
+	bool       has_subgroup_id = false;
+	for (const auto& inst: direct_insts) {
+		if (inst.op == spv::OpName && inst.words.size() >= 3u &&
+		    ReadSpirvString(inst.words.subspan(2u)) == "sample_image_heap") {
+			direct_helper = inst.words[1];
+		}
+		if (inst.op == spv::OpDecorate && inst.words.size() >= 4u &&
+		    inst.words[2] == spv::DecorationBuiltIn && inst.words[3] == spv::BuiltInSubgroupId) {
+			has_subgroup_id = true;
+		}
+	}
+	Check(has_subgroup_id, "image heap wave-split outlining: direct heap module splits across subgroups");
+	Check(direct_helper != 0u, "image heap wave-split outlining: direct heap module emits sample_image_heap helper");
+	size_t direct_calls = 0;
+	for (const auto& inst: direct_insts) {
+		if (inst.op == spv::OpFunctionCall && inst.words.size() >= 4u && inst.words[3] == direct_helper) ++direct_calls;
+	}
+	Check(direct_calls == 4u, "image heap wave-split outlining: direct heap module calls sample_image_heap 4 times");
+	std::printf("%s: image heap wave-split outlining: marked_calls=%zu direct_split=%d direct_calls=%zu words=%zu\n",
+	            g_name, heap_calls, has_subgroup_id ? 1 : 0, direct_calls, direct_compiled.spirv.size());
+}
+
 }
 
 int main() {
@@ -1176,6 +1450,9 @@ int main() {
 		CheckBranchlessRobustRawLoad();
 		CheckLiveFormattedOutlining();
 		CheckImageHeapOutlining();
+		CheckLiveFormattedOutliningDualLane();
+		CheckImageHeapOutliningD16();
+		CheckImageHeapOutliningWaveSplit();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

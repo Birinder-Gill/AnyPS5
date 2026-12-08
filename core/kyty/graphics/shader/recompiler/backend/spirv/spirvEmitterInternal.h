@@ -339,6 +339,7 @@ struct EmitterState {
 		uint32_t components      = 0;
 		uint32_t data_bits       = 0;
 		uint32_t component_count = 0;
+		uint32_t lane_half       = 0;
 		bool     coherent        = false;
 		bool     idxen           = false;
 		bool     offen           = false;
@@ -353,6 +354,7 @@ struct EmitterState {
 		uint32_t sampler_float   = 0;
 		uint32_t sampler_int     = 0;
 		uint32_t dmask           = 0xfu;
+		uint32_t data_dwords     = 1u;
 		uint32_t data_bits       = 32u;
 		uint32_t component_count = 4u;
 		auto operator<=>(const ImageHeapHelperKey&) const = default;
