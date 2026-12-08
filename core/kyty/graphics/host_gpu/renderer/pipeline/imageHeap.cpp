@@ -2735,11 +2735,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				image.tick_accessed_last = textures.m_gc_tick;
 			} else {
 				++cost.updates;
-				const bool was_gpu_modified = image.HasGpuContent();
 				textures.UpdateImage(id);
-				if (was_gpu_modified && !image.HasGpuContent() && m_held_filter.Overlaps(image.info.data)) {
-					m_held_dirty = true;
-				}
 				if (const auto stencil = textures.FindStencilPlane(image, image.info.stencil)) {
 					textures.UpdateImage(stencil);
 				}
@@ -2771,10 +2767,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		bool watched = false;
 		const bool kept = dcc != nullptr ? ReuseDcc(*dcc, settled, watched, cache) : [&] {
 			if (!RangeUnchanged(last, cache)) return false;
-			const auto& holder = textures.m_slot_images[last.sole_image];
-			return holder.heap_refs.load(std::memory_order_relaxed) != 0 &&
-			       (holder.HasGpuContent() || holder.binding.is_target ||
-			        holder.binding.shader_write);
+			Common::ScopedLock lock {textures.m_lock};
+			const auto* holder = textures.m_slot_images.try_get(last.sole_image);
+			return last.image_epoch == textures.ImageSetEpoch() && holder != nullptr && holder->registered &&
+			       holder->heap_refs.load(std::memory_order_relaxed) != 0 &&
+			       (holder->HasGpuContent() || holder->binding.is_target || holder->binding.shader_write);
 		}();
 		if (settled_out != nullptr) *settled_out = settled;
 		if (watched_out != nullptr) *watched_out = watched;
@@ -3389,27 +3386,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			bound.push_back({index, mappings, backing, std::move(*binding)});
 		}
 	}
-	std::vector<uint8_t> refresh_gpu;
-	if (!m_held_filter.Empty() && !refresh.empty()) {
-		Common::ScopedLock lock {textures.m_lock};
-		refresh_gpu.reserve(refresh.size());
-		for (const auto id: refresh) {
-			const auto* img = textures.m_slot_images.try_get(id);
-			refresh_gpu.push_back(img != nullptr && img->HasGpuContent() ? 1u : 0u);
-		}
-	}
 	textures.RefreshImages(refresh);
-	if (!refresh_gpu.empty()) {
-		Common::ScopedLock lock {textures.m_lock};
-		for (size_t i = 0; i < refresh.size(); ++i) {
-			if (!refresh_gpu[i]) continue;
-			const auto* img = textures.m_slot_images.try_get(refresh[i]);
-			if (img != nullptr && !img->HasGpuContent() && m_held_filter.Overlaps(img->info.data)) {
-				m_held_dirty = true;
-				break;
-			}
-		}
-	}
 	for (auto& item: bound) {
 		const auto* image = textures.m_slot_images.try_get(item.binding.image_id);
 		if (image != nullptr && image->serial == item.binding.image_serial &&
