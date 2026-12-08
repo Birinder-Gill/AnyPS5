@@ -1207,9 +1207,14 @@ extern "C" int RunKytyBufferBudgetPreflightTest() {
 		return required ? 1 : 77;
 	}
 	auto& graphics = gpu.graphics;
-	if (!graphics.memory_budget_ext_enabled || !graphics.maintenance4_enabled ||
-	    graphics.NonDeviceLocalMemoryTypes() == 0) {
-		std::fprintf(stderr, "%s: skipped, memory budget, maintenance4 or host memory unavailable\n", Name);
+	if (!graphics.memory_budget_ext_enabled || !graphics.maintenance4_enabled) {
+		std::fprintf(stderr, "%s: skipped, the device lacks %s\n", Name,
+		             graphics.memory_budget_ext_enabled ? "maintenance4" : "VK_EXT_memory_budget");
+		return 77;
+	}
+	if (graphics.NonDeviceLocalMemoryTypes() == 0) {
+		std::fprintf(stderr, "%s: skipped, every memory heap has VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: no host heap for the spill allocator\n",
+		             Name);
 		return 77;
 	}
 	if (!graphics.CreateAllocator()) {

@@ -70,6 +70,8 @@ class SkipJsonTests(unittest.TestCase):
         reasons = (
             ("kyty_shim_rt_corpus", "KYTY_RT_CORPUS_DIR names no folder with a manifest.txt, skipped"),
             ("kyty_shim_hot_write_watch", "skipped, asynchronous userfaultfd write protection is unavailable"),
+            ("kyty_shim_buffer_budget_preflight",
+             "skipped, every memory heap has VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: no host heap for the spill allocator"),
         )
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / "result.xml"
