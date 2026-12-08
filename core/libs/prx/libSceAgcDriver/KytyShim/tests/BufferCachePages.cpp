@@ -351,6 +351,122 @@ const char* ReplayedStoreAcrossGpuNote(RenderContext& renderer, BufferCache& buf
 	return nullptr;
 }
 
+const char* GpuLabelOrderedAfterQueuedReplayedStore(CommandScheduler& scheduler, RenderContext& renderer,
+                                                  BufferCache& buffers, uint64_t page) {
+	namespace Memory        = Libs::LibKernel::Memory;
+	const auto     label    = page + 0x460;
+	const uint32_t cleared  = 0;
+	const uint32_t signaled = 1;
+	if (!Memory::TryWriteBacking(label, &cleared, sizeof(cleared))) {
+		return "could not write initial label backing";
+	}
+	buffers.InvalidateMemory(page, Page, false);
+	(void)buffers.ObtainRange(page, 2 * BufferCache::CACHING_PAGESIZE, false, false);
+	if (buffers.IsRegionCpuDirty(page, Page)) {
+		return "a buffer read did not leave the label page clean";
+	}
+	buffers.NoteGpuWrites(page, 64);
+	if (!buffers.IsRegionGpuModified(label, sizeof(cleared)) || !buffers.NoGpuBytesNow(label, sizeof(cleared))) {
+		return "a GPU write of one line did not leave the label dword GPU-dirty elsewhere";
+	}
+	if (!Memory::TryWriteBacking(label, &cleared, sizeof(cleared))) {
+		return "the replayed store could not reach the label backing";
+	}
+	renderer.PublishReplayedWrite(label, sizeof(cleared));
+	BufferCache::GpuLabelToken token {};
+	if (!buffers.WriteGpuLabel(label, &signaled, sizeof(signaled), &token)) {
+		return "WriteGpuLabel refused the GPU-ordered label after a queued replayed store";
+	}
+	renderer.ApplyReplayedWrites();
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Flush();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	buffers.CompleteGpuLabel(token);
+	uint32_t memory = 0;
+	if (!Memory::TryReadBacking(label, &memory, sizeof(memory)) || memory != signaled) {
+		return "a queued replayed store ran after WriteGpuLabel and dropped the newer GPU label from backing";
+	}
+	if (!Memory::TryWriteBacking(label, &cleared, sizeof(cleared))) {
+		return "could not clear backing before reading back GPU copy";
+	}
+	buffers.NoteGpuWrites(label, sizeof(signaled));
+	if (!BufferCacheTestAccess::Download(buffers, label, sizeof(signaled))) {
+		return "the GPU copy of the label could not be read back";
+	}
+	if (!Memory::TryReadBacking(label, &memory, sizeof(memory)) || memory != signaled) {
+		return "a queued replayed store overwrote the newer GPU label in the GPU mirror";
+	}
+	return nullptr;
+}
+
+const char* WaitLabelOrderedAfterQueuedReplayedStore(CommandScheduler& scheduler, RenderContext& renderer,
+                                                   BufferCache& buffers, uint64_t page) {
+	namespace Memory        = Libs::LibKernel::Memory;
+	const auto     label    = page + 0x480;
+	const uint32_t cleared  = 0;
+	const uint32_t signaled = 1;
+	if (!Memory::TryWriteBacking(label, &cleared, sizeof(cleared))) {
+		return "could not write initial wait-label backing";
+	}
+	buffers.InvalidateMemory(page, Page, false);
+	(void)buffers.ObtainRange(page, 2 * BufferCache::CACHING_PAGESIZE, false, false);
+	buffers.NoteGpuWrites(page, 64);
+	if (!buffers.IsRegionGpuModified(label, sizeof(cleared)) || !buffers.NoGpuBytesNow(label, sizeof(cleared))) {
+		return "wait-label page setup did not leave label GPU-dirty without GPU bytes";
+	}
+	if (!Memory::TryWriteBacking(label, &cleared, sizeof(cleared))) {
+		return "the replayed store could not reach the wait-label backing";
+	}
+	renderer.PublishReplayedWrite(label, sizeof(cleared));
+	const auto tick = scheduler.CurrentTick();
+	scheduler.DeferLabelWrite([] {}, label, sizeof(signaled), signaled);
+	if (!scheduler.FindPendingLabel(label, sizeof(signaled)).has_value()) {
+		return "DeferLabelWrite did not leave a pending label for MaterializeWaitLabels";
+	}
+	buffers.NoteWaitLabel(label, sizeof(signaled), tick);
+	buffers.MaterializeWaitLabels(label, sizeof(signaled));
+	if (buffers.NoGpuBytesNow(label, sizeof(signaled))) {
+		return "MaterializeWaitLabels did not mark the materialized wait label GPU-written";
+	}
+	renderer.ApplyReplayedWrites();
+	const auto flush_tick = scheduler.CurrentTick();
+	scheduler.Flush();
+	scheduler.Wait(flush_tick);
+	scheduler.WaitPriorityOperations(flush_tick);
+	if (!BufferCacheTestAccess::Download(buffers, label, sizeof(signaled))) {
+		return "the materialized wait label could not be read back";
+	}
+	uint32_t memory = 0;
+	if (!Memory::TryReadBacking(label, &memory, sizeof(memory)) || memory != signaled) {
+		return "MaterializeWaitLabels applied a queued replayed store after materializing the newer label";
+	}
+	return nullptr;
+}
+
+const char* CleanupLabelOrderPage(RenderContext& renderer, BufferCache& buffers, uint64_t page, const char* failure) {
+	if (buffers.IsRegionGpuModified(page, Page) && !BufferCacheTestAccess::Download(buffers, page, Page)) {
+		return failure != nullptr ? failure : "the label page could not be cleaned after testing label order";
+	}
+	renderer.ApplyReplayedWrites();
+	if (failure == nullptr && buffers.IsRegionGpuModified(page, Page)) {
+		return "the label page stayed GPU-dirty after cleanup";
+	}
+	return failure;
+}
+
+const char* CheckGpuLabelOrderedAfterQueuedReplayedStore(CommandScheduler& scheduler, RenderContext& renderer,
+                                                       BufferCache& buffers, uint64_t page) {
+	return CleanupLabelOrderPage(renderer, buffers, page,
+	                             GpuLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, page));
+}
+
+const char* CheckWaitLabelOrderedAfterQueuedReplayedStore(CommandScheduler& scheduler, RenderContext& renderer,
+                                                        BufferCache& buffers, uint64_t page) {
+	return CleanupLabelOrderPage(renderer, buffers, page,
+	                             WaitLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, page));
+}
+
 const char* CheckReplayedStoreAcrossGpuNote(RenderContext& renderer, BufferCache& buffers, uint64_t page, LaterGpuNote order) {
 	const auto* failure = ReplayedStoreAcrossGpuNote(renderer, buffers, page, order);
 	if (buffers.IsRegionGpuModified(page, Page) && !BufferCacheTestAccess::Download(buffers, page, Page)) {
@@ -860,6 +976,16 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckCpReadAheadStopsAtLimitCleanAndUnsubmitted(scheduler, buffers, BlockAt(address, 1) + 8 * Page));
+	}
+	if (failures == 0) {
+		const auto label_pages = BlockAt(address, 2) + 7 * Page;
+		if (!renderer.MapMemory(label_pages, 2 * Page)) {
+			failures += Report("could not register label-order pages in renderer");
+		} else {
+			failures += Report(CheckGpuLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages));
+			failures += Report(CheckWaitLabelOrderedAfterQueuedReplayedStore(scheduler, renderer, buffers, label_pages + Page));
+			renderer.UnmapMemory(label_pages, 2 * Page);
+		}
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
