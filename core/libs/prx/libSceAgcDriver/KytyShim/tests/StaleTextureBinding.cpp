@@ -335,6 +335,11 @@ void CheckTableStateBudget(GraphicContext& graphics, uint64_t base) {
 		                     .image_tables = {std::make_shared<IR::ImageTableSnapshot>(
 		                         IR::ImageTableSnapshot {.slots = slots, .slots_id = program + 1u})}});
 	}
+	std::vector<ShaderStageRuntime> runtimes;
+	runtimes.reserve(Programs);
+	for (uint32_t program = 0; program < Programs; ++program) {
+		runtimes.push_back({modules[program].get(), &snapshots[program]});
+	}
 	ShaderModule plain;
 	plain.info.stage = ShaderType::Compute;
 	plain.info.info.images.push_back(SampledImage());
@@ -348,7 +353,7 @@ void CheckTableStateBudget(GraphicContext& graphics, uint64_t base) {
 	for (uint32_t round = 0; round < Rounds; ++round) {
 		for (uint32_t program = 0; program < Programs; ++program) {
 			RenderExecutorTestAccess::Reset(executor);
-			executor.PrepareBindings(ShaderStageRuntime {modules[program].get(), &snapshots[program]}, prepared[program]);
+			executor.PrepareBindings(runtimes[program], prepared[program]);
 			if (round >= 2) {
 				++measured;
 				reused += prepared[program].tables_reused ? 1u : 0u;
